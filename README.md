@@ -26,6 +26,33 @@ GitHub, run `uv add git+https://github.com/ginesr/folio.git`.
 The distribution is `folio-sql`. The Python import and command are both
 `folio`. The `folio` distribution on PyPI belongs to a different project.
 
+### Vendor Folio without a build-time install
+
+If your build cannot fetch or install packages, copy Folio into your application
+on your development machine. From the Folio checkout, run the following with
+Bash and `rsync` available.
+
+```sh
+./scripts/vendor.sh ../myproject/folio
+```
+
+Pass the **package directory** named `folio` beside your `app.py`, or use
+`../myproject/src/folio` if the application imports from `src/`. The parent
+directory must already exist. The [script](scripts/vendor.sh) copies only
+`src/folio/`. Your runtime still needs Python 3.11+, PyYAML 6.0.1 or newer,
+and any [database driver](#choose-a-driver) you use. SQLite is built into Python.
+
+Commit the copied directory in your application, including `FOLIO_REVISION`.
+It records the checkout's commit with a `-dirty` suffix for local package
+changes, or `unknown` when Git metadata is unavailable. Use the usual
+`from folio import Catalog, Database` imports and run `python -m folio validate`
+from the application directory to check your queries.
+
+To update, rerun the same command from the desired Folio checkout, review the
+diff, and commit it in your application. **The script overwrites local edits
+and removes obsolete files** in the copy. It refuses a nonempty destination
+without `FOLIO_REVISION`. Keep your application code and queries outside it.
+
 ## Quickstart
 
 Create `queries/customers.yml` in your application.
