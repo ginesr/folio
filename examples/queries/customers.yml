@@ -1,0 +1,14 @@
+find:
+  result: row
+  sql: |
+    SELECT c.id, c.name
+    FROM customers AS c
+    WHERE c.id = :id
+
+selected:
+  sql: |
+    SELECT c.id, c.name
+    FROM customers AS c
+    WHERE {{use:visible(c)}}
+      AND c.id IN (:ids[])
+    ORDER BY c.id

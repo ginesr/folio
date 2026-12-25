@@ -1,36 +1,128 @@
 # Folio
 
-Write SQL in YAML and call it by name from Python. Use Folio to run SQL
-on an existing SQLite, PostgreSQL or MySQL connection. Keep SQL in the catalog
-and choose between plain keyword arguments and typed dataclass specs. You can
-also compile SQL and bound parameters without opening a connection.
+Keep SQL in YAML and call it by name from Python. Folio binds parameters,
+expands shared predicates and runs reads and writes on your existing SQLite,
+PostgreSQL or MySQL connection. You can also compile queries offline.
+
+[Quickstart](#quickstart) · [Validation](#validate-a-catalog) · [Drivers](#choose-a-driver) · [Predicates](#shared-predicates) · [Listings](#filter-sort-and-page-a-listing) · [Specs and streaming](#typed-specs-and-streaming) · [Writes](#writes-and-transactions) · [Examples](#run-from-a-checkout)
 
 ## Install
 
-Requires Python 3.11+ and PyYAML. Install from GitHub with uv.
+Use Python 3.11 or newer. The base install includes PyYAML and works with
+Python's built-in SQLite driver. From an application next to a Folio checkout,
+choose one command.
 
 ```sh
-uv add git+https://github.com/ginesr/folio.git
+uv add ../folio
+uv add '../folio[postgres]'
+uv add '../folio[mysql]'
 ```
 
-Or install a local checkout into your active environment.
+For local development use `uv add --editable ../folio`. With pip, install
+the same path into your active environment, for example
+`python -m pip install '../folio[postgres]'`. To install the version on
+GitHub, run `uv add git+https://github.com/ginesr/folio.git`.
+
+The distribution is `folio-sql`. The Python import and command are both
+`folio`. The `folio` distribution on PyPI belongs to a different project.
+
+## Quickstart
+
+Create `queries/customers.yml` in your application.
+
+```yaml
+find:
+  result: row
+  sql: |
+    SELECT c.id, c.name
+    FROM customers AS c
+    WHERE c.id = :id
+```
+
+Save the following as `app.py` and run `uv run python app.py` from the same
+directory as `queries/`. The database lives in memory.
+
+```python
+import sqlite3
+from contextlib import closing
+from folio import Catalog, Database
+
+catalog = Catalog("queries")
+with closing(sqlite3.connect(":memory:")) as connection:
+    connection.execute(
+        "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, tenant_id INTEGER, deleted_at TEXT)"
+    )
+    connection.execute("INSERT INTO customers VALUES (42, 'Ada', 7, NULL)")
+    db = Database(connection, catalog)
+    print(db.run("customers.find", id=42))  # {'id': 42, 'name': 'Ada'}
+```
+
+The path relative to the catalog root and the entry key form the dotted name.
+For example, `queries/store/orders.yml` with a `latest` entry becomes
+`store.orders.latest`. If the catalog lives next to your script, resolve its
+path relative to the script so it works from any directory.
+
+```python
+from pathlib import Path
+
+catalog = Catalog(Path(__file__).parent / "queries")
+```
+
+To inspect a statement without running SQL, compile it directly.
+
+```python
+query = catalog.compile("customers.find", id=42)
+assert query.sql.endswith("WHERE c.id = ?")
+assert query.params == (42,)
+```
+
+The application supplies the connection and controls authorization.
+Folio closes its cursors and leaves the connection's row factory unchanged.
+
+| YAML `result` | Return value of `db.run()` |
+| --- | --- |
+| `rows` (default) | A `Result` with `.rows` as a list of dictionaries and `.total` as an optional integer |
+| `row` | One dictionary or `None` when there is no match |
+| `value` | Exactly one cell, including `None` for SQL NULL |
+
+Use unique column names or aliases. Duplicate names and invalid result shapes
+raise `ResultError`. Driver failures raise `ExecutionError` with the statement
+name and error code.
+
+## Validate a catalog
+
+Run `uv run folio validate` from your application root. The default directory
+is `queries/` and the default dialect is SQLite. Both `folio` and
+`python -m folio` work after installation.
 
 ```sh
-python -m pip install ./folio
+uv run folio validate queries/
+uv run folio validate queries/ --dialect postgres --list
+uv run folio validate queries/ --dialect mysql
 ```
 
-The distribution is `folio-sql` and the import is `folio`. Install from the
-repository or a local path. The `folio` distribution on PyPI is an unrelated project.
+The command checks all files, including unused predicates. It checks the YAML
+structure, names, placeholders, filter and count parameters, ordering, write
+guards and known driver restrictions. It needs no database or optional driver.
+Run the statements against your database to check SQL syntax, schema and
+permissions.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Valid catalog. `--list` prints sorted dotted names in place of a summary. |
+| `1` | Missing, empty or invalid catalog. The first error goes to stderr. |
+| `2` | Invalid command arguments. |
+
+For example, a delete without an outer `WHERE` produces a diagnostic like this.
+
+```text
+folio: /app/queries/orders.yml: orders.remove: delete requires an outer WHERE or allow_all: true
+```
 
 ## Choose a driver
 
-SQLite uses Python's `sqlite3`. Install only the extras you use. From a local
-checkout, run one of the following in your application environment.
-
-```sh
-python -m pip install './folio[postgres]'
-python -m pip install './folio[mysql]'
-```
+The PostgreSQL extra provides psycopg 3. This example assumes the `customers`
+table already exists on the server.
 
 ```python
 import os
@@ -42,8 +134,26 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as connection:
     customer = db.run("customers.find", id=42)
 ```
 
-For MySQL, pass a synchronous `pymysql.connect(...)` connection in the same
-way. Folio detects the driver. Use the SQL dialect of your server in YAML.
+For MySQL, pass an existing PyMySQL connection. This example uses environment
+variables and lets Folio manage the outermost write transaction.
+
+```python
+import os
+import pymysql
+from folio import Catalog, Database
+
+with pymysql.connect(
+    host=os.environ["MYSQL_HOST"],
+    user=os.environ["MYSQL_USER"],
+    password=os.environ["MYSQL_PASSWORD"],
+    database=os.environ["MYSQL_DATABASE"],
+    autocommit=True,
+) as connection:
+    db = Database(connection, Catalog("queries"))
+    customer = db.run("customers.find", id=42)
+```
+
+Folio detects the driver. Use the SQL dialect of your server in YAML.
 Folio translates named binds, including those in CTEs, filters and shared
 predicates. It leaves database functions and operators in your SQL.
 
@@ -58,48 +168,6 @@ For compile-only use, select the dialect explicitly, for example
 `Database`, use `db.catalog.compile(...)`. Pass the resulting SQL and parameter
 tuple together to the driver, including an empty tuple. Write ordinary percent
 signs in YAML. Folio escapes literal percent signs for the two `%s` drivers.
-
-## A first query
-
-Create `queries/customers.yml` in your application.
-
-```yaml
-find:
-  result: row
-  sql: |
-    SELECT c.id, c.name
-    FROM customers AS c
-    WHERE c.id = :id
-```
-
-The directory path, filename and entry form the dotted statement name.
-For example, `queries/store/orders.yml` with an entry named `latest` becomes
-`store.orders.latest`.
-
-```python
-from folio import Catalog, Database
-
-catalog = Catalog("queries")
-db = Database(connection, catalog)  # Your existing sqlite3 connection
-customer = db.run("customers.find", id=42)
-
-# To inspect the SQL without executing it
-query = catalog.compile("customers.find", id=42)
-```
-
-`query.sql` ends in `WHERE c.id = ?` and `query.params` is `(42,)`.
-The application supplies the connection and controls authorization.
-Folio closes its cursors and leaves the connection's row factory unchanged.
-
-| YAML `result` | Return value of `db.run()` |
-| --- | --- |
-| `rows` (default) | A `Result` with `.rows` as a list of dictionaries and `.total` as an optional integer |
-| `row` | One dictionary or `None` when there is no match |
-| `value` | Exactly one cell, including `None` for SQL NULL |
-
-Use unique column names or aliases. Duplicate names and invalid result shapes
-raise `ResultError`. Driver failures raise `ExecutionError` with the statement
-name and error code.
 
 ## Shared predicates
 
@@ -262,9 +330,10 @@ the stream until the `with` block exits. Even an early exit closes the cursor.
 
 ## Writes and transactions
 
-This example targets SQLite. Declare `operation` on each write. It defaults to `select` and must match the
-SQL verb. Put these statements in `queries/store/management.yml` alongside the
-shared `visible` predicate defined earlier.
+This example targets SQLite. Declare `operation` on each write. It defaults
+to `select` and must match the SQL verb. Put these statements in
+`queries/store/management.yml` and keep the shared `visible` predicate in
+`queries/_predicates.yml`.
 
 ```yaml
 create:
@@ -315,13 +384,15 @@ print(items.rowcount, updated)
 ```
 
 - **Plain writes** return a `WriteResult` with the affected `rowcount`. For
-  a successful plain insert, `last_id` holds the last SQLite rowid when Folio
+  MySQL auto-increment inserts, `last_id` holds the generated ID. For a
+  successful SQLite insert, `last_id` holds the last rowid when Folio
   can verify the target using SQLite 3.37+ table metadata. It is `None` for
   ambiguous targets, `WITHOUT ROWID` tables, skipped inserts, `DO UPDATE`
   upserts, other operations and batches.
 - **RETURNING** uses the same `rows`, `row` and `value` shapes as reads on
-  PostgreSQL and SQLite 3.35+. MySQL rejects `RETURNING` before execution. Use `RETURNING id` and `result: value` for an explicit key.
-  A shape error rolls back the write.
+  PostgreSQL and SQLite 3.35+. Folio rejects `RETURNING` for MySQL before
+  execution. Use `RETURNING id` and `result: value` for an explicit key on
+  supported drivers. A shape error rolls back the write.
 - **Batches** accept an iterable of mappings. Folio binds every item before
   executing the batch and returns the combined row count. Empty batches affect
   zero rows. Use individual `execute` calls inside a transaction when you need
@@ -371,11 +442,24 @@ under application control and use database permissions to restrict access.
 
 ## Run from a checkout
 
+Run these commands from the Folio repository. All four scripts use in-memory
+SQLite databases and the [sample catalog](examples/queries). The write example
+uses SQLite 3.37+.
+
+| Command | What to look for |
+| --- | --- |
+| [`uv run examples/quickstart.py`](examples/quickstart.py) | A named lookup returns Ada as a dictionary. |
+| [`uv run examples/latest.py`](examples/latest.py) | A window function skips a deleted order. A typed spec pages, counts and streams the matching orders. |
+| [`uv run examples/report.py`](examples/report.py) | `prepare_binds` converts a date range into two parameters. `transform` gets customer names in one scoped read per nonempty page. |
+| [`uv run examples/writes.py`](examples/writes.py) | An invalid item quantity rolls back a price change. The order still costs 3,200 cents. |
+
 ```sh
-uv run examples/latest.py
-uv run examples/writes.py
+uv run folio validate examples/queries --list
 uv run python -m unittest discover -s tests
 ```
+
+The sample writes include SQLite `RETURNING`. Validating that catalog with
+`--dialect mysql` demonstrates the unsupported operation diagnostic.
 
 The default run skips integration tests without their connection settings.
 For a full run, set `FOLIO_POSTGRES_DSN` to a psycopg connection string and
@@ -385,9 +469,3 @@ dedicated test databases. The tests use connection-local temporary tables.
 ```sh
 uv run --all-extras python -m unittest discover -s tests
 ```
-
-The [read example](examples/latest.py) builds an in-memory SQLite database. It prints
-Ada's latest order, a page with one of two matching orders, a separate count,
-a single order and the tenant's revenue in cents. The [write example](examples/writes.py)
-uses SQLite 3.37+ and demonstrates how a failed item insert rolls back an order
-update. Neither example needs an external service.
