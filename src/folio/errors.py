@@ -8,3 +8,11 @@ class CatalogError(FolioError):
 
 class BindError(FolioError):
     """The supplied parameters do not match the statement."""
+
+
+class ExecutionError(FolioError):
+    """The database could not execute or fetch a statement."""
+
+
+class ResultError(FolioError):
+    """The database result does not match the declared shape."""

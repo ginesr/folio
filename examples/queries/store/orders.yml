@@ -17,3 +17,40 @@ latest:
       AND r.position = 1
       AND r.total_cents >= :minimum
     ORDER BY r.id
+
+search:
+  sql: |
+    SELECT o.id, o.customer_id, o.total_cents
+    FROM orders AS o
+    WHERE {{use:visible(o)}}
+      {{filters}}
+    {{order}}
+    {{page}}
+  count: |
+    SELECT COUNT(*) FROM orders AS o
+    WHERE {{use:visible(o)}}
+      {{filters}}
+  filters:
+    minimum: AND o.total_cents >= :minimum
+    customers: AND o.customer_id IN (:customer_ids[])
+    period: AND o.created_at BETWEEN :start AND :end
+  sort:
+    date: o.created_at
+    total: o.total_cents
+    id: o.id
+  default_sort:
+    - date DESC
+    - id DESC
+
+find:
+  result: row
+  sql: |
+    SELECT o.id, o.customer_id, o.total_cents
+    FROM orders AS o
+    WHERE {{use:visible(o)}} AND o.id = :id
+
+revenue:
+  result: value
+  sql: |
+    SELECT SUM(o.total_cents) FROM orders AS o
+    WHERE {{use:visible(o)}}

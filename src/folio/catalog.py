@@ -6,8 +6,9 @@ from pathlib import Path
 
 import yaml
 
-from .compiler import IDENTIFIER, Predicate, Query, Statement, predicate, statement
+from .compiler import IDENTIFIER, Predicate, Query, predicate
 from .errors import CatalogError
+from .statement import Statement, statement
 
 
 class _Loader(yaml.SafeLoader):
@@ -77,13 +78,20 @@ class Catalog:
 
     def compile(self, name: str, /, **params: object) -> Query:
         """Bind values to one statement, leaving transaction control to the caller."""
+        return self._lookup(name).bind(params)
+
+    def compile_count(self, name: str, /, **params: object) -> Query:
+        """Bind the explicit count with the same filters as the listing."""
+        return self._lookup(name).bind(params, count_only=True)
+
+    def _lookup(self, name: str) -> Statement:
         if not re.fullmatch(rf"{IDENTIFIER}(?:\.{IDENTIFIER})+", name):
             raise CatalogError(f"invalid statement name: {name!r}")
         domain, key = name.rsplit(".", 1)
         entries = self._file(domain)
         if key not in entries:
             raise CatalogError(f"unknown statement: {name}")
-        return entries[key].bind(params)
+        return entries[key]
 
     def validate(self) -> list[str]:
         """Load the full catalog and return all statement names in sorted order."""

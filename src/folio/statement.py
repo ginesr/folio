@@ -1,0 +1,141 @@
+"""Validate a catalog entry once and resolve its controls for each call."""
+
+from dataclasses import dataclass
+
+from .compiler import Fragment, Predicate, Query, Slot, fragment
+from .errors import BindError, CatalogError
+from .pagination import Page, Sort
+
+
+@dataclass(frozen=True)
+class Statement:
+    name: str
+    sql: Fragment
+    result: str
+    filters: tuple[Fragment, ...]
+    sort: dict[str, str]
+    defaults: Sort | None
+    count: Fragment | None
+
+    def bind(self, params: dict[str, object], *, count_only=False) -> Query:
+        # Plain :page and :sort binds remain valid on queries without controls.
+        page = params.pop("page") if isinstance(params.get("page"), Page) else None
+        sort = params.pop("sort") if isinstance(params.get("sort"), Sort) else None
+        if count_only:
+            if page or sort:
+                raise BindError(f"{self.name}: count takes no page or sort")
+        elif Slot.PAGE in self.sql.parts and page is None:
+            raise BindError(f"{self.name}: expected a Page")
+        elif page and Slot.PAGE not in self.sql.parts:
+            raise BindError(f"{self.name}: paging is not supported")
+        if sort and not self.defaults:
+            raise BindError(f"{self.name}: sorting is not supported")
+
+        active = [
+            block for block in self.filters if not params.keys().isdisjoint(block.binds)
+        ]
+        unused = params.keys() - self.sql.binds
+        for block in active:
+            unused.difference_update(block.binds)
+        if unused:
+            raise BindError(f"{self.name}: unknown parameter {min(unused)!r}")
+
+        total = None
+        if count_only or (page and page.with_total):
+            if not self.count:
+                raise BindError(f"{self.name}: no count defined")
+            total = Query(
+                *self.count.render(self.name, params, filters=active), result="value"
+            )
+            if count_only:
+                return total
+
+        order = ""
+        if self.defaults:
+            order = (sort or self.defaults).order_by(
+                self.sort, self.defaults if sort else None
+            )
+        sql, args = self.sql.render(
+            self.name, params, filters=active, order=order, page=page
+        )
+        return Query(sql, args, self.result, total)
+
+
+def _sorting(name, entry, ordered):
+    if not ordered:
+        if "sort" in entry or "default_sort" in entry:
+            raise CatalogError(f"{name}: missing order slot")
+        return {}, None
+    expressions = entry.get("sort")
+    if not isinstance(expressions, dict) or not expressions:
+        raise CatalogError(f"{name}: expected sort mapping")
+    for key, expr in expressions.items():
+        fragment(f"{name}.sort.{key}", expr, "sort", {})
+    terms = entry.get("default_sort")
+    if not isinstance(terms, list) or not all(isinstance(term, str) for term in terms):
+        raise CatalogError(f"{name}: expected default_sort list")
+    try:
+        pairs = []
+        for term in terms:
+            key, direction = term.split()
+            pairs.append((key, direction))
+        defaults = Sort(tuple(pairs))
+        defaults.order_by(expressions)
+    except (ValueError, BindError) as exc:
+        raise CatalogError(f"{name}: invalid default_sort") from exc
+    return expressions, defaults
+
+
+def statement(name: str, entry: dict, predicates: dict[str, Predicate]) -> Statement:
+    if not isinstance(entry, dict) or "sql" not in entry:
+        raise CatalogError(f"{name}: expected a mapping with sql")
+    unknown = entry.keys() - {
+        "sql",
+        "with",
+        "result",
+        "count",
+        "filters",
+        "sort",
+        "default_sort",
+    }
+    if unknown:
+        raise CatalogError(f"{name}: unknown field {min(unknown)!r}")
+
+    cte = fragment(name, entry["with"], "WITH", predicates) if "with" in entry else None
+    sql = fragment(name, entry["sql"], "SELECT", predicates, prefix=cte)
+    paged = Slot.PAGE in sql.parts
+    ordered = Slot.ORDER in sql.parts
+    result = entry.get("result", "rows")
+    if result not in ("rows", "row", "value") or (
+        result != "rows" and (paged or ordered)
+    ):
+        raise CatalogError(f"{name}: invalid result for statement")
+    expressions, defaults = _sorting(name, entry, ordered)
+
+    count = None
+    if "count" in entry:
+        if not paged:
+            raise CatalogError(f"{name}: count requires pagination")
+        count = fragment(
+            f"{name}.count", entry["count"], "count", predicates, prefix=cte
+        )
+        if count.binds != sql.binds:
+            raise CatalogError(f"{name}: count parameters differ from sql")
+
+    blocks = []
+    used = set(sql.binds)
+    definitions = entry.get("filters", {})
+    if not isinstance(definitions, dict) or ("filters" in entry and not definitions):
+        raise CatalogError(f"{name}: expected nonempty filters mapping")
+    for query in (sql, count):
+        if query and (Slot.FILTERS in query.parts) != bool(definitions):
+            raise CatalogError(f"{name}: filters must match the slots in sql and count")
+    for key, text in sorted(definitions.items()):
+        block = fragment(f"{name}.filters.{key}", text, "filter", predicates)
+        if not block.binds or used.intersection(block.binds):
+            raise CatalogError(f"{name}: filter {key!r} needs its own parameters")
+        used.update(block.binds)
+        blocks.append(block)
+    if (paged and "page" in used) or (ordered and "sort" in used):
+        raise CatalogError(f"{name}: parameter shadows a listing control")
+    return Statement(name, sql, result, tuple(blocks), expressions, defaults, count)

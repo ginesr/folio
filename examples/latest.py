@@ -4,7 +4,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from folio import Catalog
+from folio import Catalog, Database, Page, Sort
 
 
 def main():
@@ -30,6 +30,19 @@ def main():
         """)
         for row in connection.execute(query.sql, query.params):
             print(row)
+
+        db = Database(connection, catalog)
+        criteria = {"tenant_id": 7, "minimum": 1000}
+        page = db.run(
+            "store.orders.search",
+            **criteria,
+            sort=Sort.desc("total"),
+            page=Page(number=1, size=1, with_total=True),
+        )
+        print(page.rows, "of", page.total)
+        print("Matching orders", db.count("store.orders.search", **criteria))
+        print("Order", db.run("store.orders.find", tenant_id=7, id=2))
+        print("Revenue in cents", db.run("store.orders.revenue", tenant_id=7))
 
 
 if __name__ == "__main__":
