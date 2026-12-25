@@ -1,8 +1,8 @@
-"""Compile YAML catalogs and run named SQLite reads."""
+"""Compile YAML catalogs and run named SQLite statements."""
 
 from .catalog import Catalog
 from .compiler import Query
-from .database import Database, Result
+from .database import Database, Result, WriteResult
 from .errors import BindError, CatalogError, ExecutionError, FolioError, ResultError
 from .pagination import Page, Sort
 
@@ -18,4 +18,5 @@ __all__ = [
     "Result",
     "ResultError",
     "Sort",
+    "WriteResult",
 ]

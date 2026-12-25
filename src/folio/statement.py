@@ -1,8 +1,8 @@
 """Validate a catalog entry once and resolve its controls for each call."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from .compiler import Fragment, Predicate, Query, Slot, fragment
+from .compiler import Fragment, Predicate, Query, Slot, fragment, insert_target
 from .errors import BindError, CatalogError
 from .pagination import Page, Sort
 
@@ -11,11 +11,13 @@ from .pagination import Page, Sort
 class Statement:
     name: str
     sql: Fragment
-    result: str
-    filters: tuple[Fragment, ...]
-    sort: dict[str, str]
-    defaults: Sort | None
-    count: Fragment | None
+    result: str | None
+    filters: tuple[Fragment, ...] = ()
+    sort: dict[str, str] = field(default_factory=dict)
+    defaults: Sort | None = None
+    count: Fragment | None = None
+    operation: str = "select"
+    target: tuple[str | None, str] | None = None
 
     def bind(self, params: dict[str, object], *, count_only=False) -> Query:
         # Plain :page and :sort binds remain valid on queries without controls.
@@ -58,7 +60,7 @@ class Statement:
         sql, args = self.sql.render(
             self.name, params, filters=active, order=order, page=page
         )
-        return Query(sql, args, self.result, total)
+        return Query(sql, args, self.result, total, self.operation)
 
 
 def _sorting(name, entry, ordered):
@@ -89,26 +91,48 @@ def _sorting(name, entry, ordered):
 def statement(name: str, entry: dict, predicates: dict[str, Predicate]) -> Statement:
     if not isinstance(entry, dict) or "sql" not in entry:
         raise CatalogError(f"{name}: expected a mapping with sql")
-    unknown = entry.keys() - {
-        "sql",
-        "with",
-        "result",
-        "count",
-        "filters",
-        "sort",
-        "default_sort",
-    }
+    operation = entry.get("operation", "select")
+    if operation not in ("select", "insert", "update", "delete"):
+        raise CatalogError(f"{name}: invalid operation")
+    allowed = {"operation", "sql", "with", "result"}
+    if operation == "select":
+        allowed.update(("count", "filters", "sort", "default_sort"))
+    elif operation in ("update", "delete"):
+        allowed.add("allow_all")
+    unknown = entry.keys() - allowed
     if unknown:
-        raise CatalogError(f"{name}: unknown field {min(unknown)!r}")
+        raise CatalogError(f"{name}: unknown field {min(unknown)!r} for {operation}")
 
     cte = fragment(name, entry["with"], "WITH", predicates) if "with" in entry else None
-    sql = fragment(name, entry["sql"], "SELECT", predicates, prefix=cte)
+    sql = fragment(name, entry["sql"], operation.upper(), predicates, prefix=cte)
+    result = entry.get("result", "rows")
+    if result not in ("rows", "row", "value"):
+        raise CatalogError(f"{name}: invalid result for statement")
+
+    if operation != "select":
+        allow_all = entry.get("allow_all", False)
+        if type(allow_all) is not bool:
+            raise CatalogError(f"{name}: allow_all must be a boolean")
+        if (
+            operation in ("update", "delete")
+            and "WHERE" not in sql.outer
+            and not allow_all
+        ):
+            raise CatalogError(
+                f"{name}: {operation} requires an outer WHERE or allow_all: true"
+            )
+        if "RETURNING" not in sql.outer:
+            if "result" in entry:
+                raise CatalogError(f"{name}: result requires RETURNING")
+            result = None
+        target = None
+        if operation == "insert" and not result and "UPDATE" not in sql.outer:
+            target = insert_target(entry["sql"])
+        return Statement(name, sql, result, operation=operation, target=target)
+
     paged = Slot.PAGE in sql.parts
     ordered = Slot.ORDER in sql.parts
-    result = entry.get("result", "rows")
-    if result not in ("rows", "row", "value") or (
-        result != "rows" and (paged or ordered)
-    ):
+    if result != "rows" and (paged or ordered):
         raise CatalogError(f"{name}: invalid result for statement")
     expressions, defaults = _sorting(name, entry, ordered)
 

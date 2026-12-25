@@ -1,9 +1,9 @@
 # Folio
 
-Write SQL in YAML and call it by name from Python. Use Folio to run reads
+Write SQL in YAML and call it by name from Python. Use Folio to run SQL
 against an existing SQLite connection or compile SQL and bound parameters for
-your own code. Folio supports CTEs, shared predicates, optional filters, sorting
-and pagination. Writes and additional database adapters are planned.
+your own code. Folio supports CTEs, shared predicates, optional filters, sorting,
+pagination, writes and transactions.
 
 ## Install
 
@@ -51,7 +51,7 @@ query = catalog.compile("customers.find", id=42)
 ```
 
 `query.sql` ends in `WHERE c.id = ?` and `query.params` is `(42,)`.
-The application owns the connection, authorization and transactions.
+The application supplies the connection and controls authorization.
 Folio closes its cursors and leaves the connection's row factory unchanged.
 
 | YAML `result` | Return value of `db.run()` |
@@ -175,11 +175,92 @@ For SQL only, `catalog.compile()` accepts the same controls and returns the
 optional count query in `query.count`. Use `catalog.compile_count()` or
 `db.count()` with just the filter and fixed parameters.
 
+## Writes and transactions
+
+Declare `operation` on each write. It defaults to `select` and must match the
+SQL verb. Put these statements in `queries/store/management.yml` alongside the
+shared `visible` predicate defined earlier.
+
+```yaml
+create:
+  operation: insert
+  sql: |
+    INSERT INTO orders (tenant_id, customer_id, total_cents)
+    VALUES (:tenant_id, :customer_id, :total_cents)
+
+add_item:
+  operation: insert
+  sql: |
+    INSERT INTO order_items (order_id, product_id, quantity)
+    VALUES (:order_id, :product_id, :quantity)
+
+revise_total:
+  operation: update
+  result: row
+  sql: |
+    UPDATE orders AS o SET total_cents = :total_cents
+    WHERE {{use:visible(o)}} AND o.id = :id
+    RETURNING id, total_cents
+
+remove:
+  operation: delete
+  sql: |
+    DELETE FROM orders AS o
+    WHERE {{use:visible(o)}} AND o.id = :id
+```
+
+```python
+db = Database(connection, Catalog("queries"))
+with db.transaction():
+    order = db.execute(
+        "store.management.create", tenant_id=7, customer_id=1, total_cents=3200
+    )
+    items = db.execute_many(
+        "store.management.add_item",
+        [
+            {"order_id": order.last_id, "product_id": 10, "quantity": 1},
+            {"order_id": order.last_id, "product_id": 20, "quantity": 2},
+        ],
+    )
+
+updated = db.execute(
+    "store.management.revise_total", tenant_id=7, id=order.last_id, total_cents=3500
+)
+print(items.rowcount, updated)
+```
+
+- **Plain writes** return a `WriteResult` with the affected `rowcount`. For
+  a successful plain insert, `last_id` holds the last SQLite rowid when Folio
+  can verify the target using SQLite 3.37+ table metadata. It is `None` for
+  ambiguous targets, `WITHOUT ROWID` tables, skipped inserts, `DO UPDATE`
+  upserts, other operations and batches.
+- **RETURNING** uses the same `rows`, `row` and `value` shapes as reads on
+  SQLite 3.35+. Use `RETURNING id` and `result: value` for an explicit key.
+  A shape error rolls back the write.
+- **Batches** accept an iterable of mappings. Folio binds every item before
+  executing the batch and returns the combined row count. Empty batches affect
+  zero rows. Use individual `execute` calls inside a transaction when you need
+  `RETURNING` results.
+- **Transactions** commit on success and roll back on exceptions. Each
+  standalone write or batch is atomic. If the connection already has an
+  active transaction, Folio uses a savepoint and leaves the outer commit to
+  its owner. Nested blocks work the same way. Avoid SQLite's `OR ROLLBACK`
+  conflict policy when you need to preserve an outer transaction.
+
+Updates and deletes require an outer `WHERE`. Only add `allow_all: true` to a
+definition when a full-table change is intentional. This check verifies the
+presence of the clause. Your application must still provide the correct scope.
+Listing controls are for reads only.
+
+Use `Database(connection, catalog, read_only=True)` to disable both write
+methods on that instance. For compile-only use, `catalog.compile()` returns
+the SQL, parameters and declared operation without executing the statement.
+
 ## Catalog rules
 
 - Put trusted SQL in UTF-8 `.yml` files. Use lowercase snake case for file and
   directory names, entries, aliases and parameters. Start each name with a letter.
-- Use one `sql` block starting with `SELECT`. Put an optional `WITH` clause in
+- Start `sql` with `SELECT` or the declared write verb. Put an optional `WITH` clause in
   a separate `with` block. Omit the final semicolon.
 - Use `:name` for scalar values. Repeated names reuse the same input in SQL
   order. `None` binds SQL NULL. Missing and extra arguments raise `BindError`.
@@ -201,9 +282,12 @@ under application control and use database permissions to restrict access.
 
 ```sh
 uv run examples/latest.py
+uv run examples/writes.py
 uv run python -m unittest discover -s tests
 ```
 
-The [example](examples/latest.py) builds an in-memory SQLite database. It prints
+The [read example](examples/latest.py) builds an in-memory SQLite database. It prints
 Ada's latest order, a page with one of two matching orders, a separate count,
-a single order and the tenant's revenue in cents. No external service is required.
+a single order and the tenant's revenue in cents. The [write example](examples/writes.py)
+uses SQLite 3.37+ and demonstrates how a failed item insert rolls back an order
+update. Neither example needs an external service.

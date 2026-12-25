@@ -40,8 +40,9 @@ _CLAUSES = {
 class Query:
     sql: str
     params: tuple[object, ...] = field(repr=False)
-    result: str = "rows"
+    result: str | None = "rows"
     count: "Query | None" = None
+    operation: str = "select"
 
 
 class Slot(Enum):
@@ -94,12 +95,14 @@ def _validate_slot(name, kind, slot, depth, outer, slots):
         raise CatalogError(f"{name}: paging requires ordering")
 
 
-def _parse(name: str, sql: str, kind: str, predicates: dict[str, Predicate]):
+def _parse(
+    name: str, sql: str, kind: str, predicates: dict[str, Predicate], outer: set[str]
+):
     if not isinstance(sql, str) or not sql.strip():
         raise CatalogError(f"{name}: expected nonempty SQL for {kind}")
 
     expected = {"count": "SELECT", "filter": "AND"}.get(kind, kind)
-    outer = set()
+    writing = kind in ("INSERT", "UPDATE", "DELETE")
     slots = set()
     first = True
     depth = 0
@@ -120,7 +123,7 @@ def _parse(name: str, sql: str, kind: str, predicates: dict[str, Predicate]):
             depth -= 1
             if depth < 0:
                 raise CatalogError(f"{name}: unexpected closing parenthesis")
-        if keyword in {"INSERT", "UPDATE", "DELETE", "INTO"}:
+        if not writing and keyword in {"INSERT", "UPDATE", "DELETE", "INTO"}:
             raise CatalogError(f"{name}: expected a read")
         if token.lastgroup == "slot":
             slot = Slot(text.strip())
@@ -131,6 +134,8 @@ def _parse(name: str, sql: str, kind: str, predicates: dict[str, Predicate]):
         if Slot.ORDER in slots or Slot.PAGE in slots:
             raise CatalogError(f"{name}: order and page must be last")
         if not depth:
+            if writing and keyword in ("RETURNING", "UPDATE"):
+                outer.add(keyword)
             if keyword in _CLAUSES:
                 outer.add(keyword)
                 if kind in ("filter", "predicate", "sort"):
@@ -174,8 +179,33 @@ def _parse(name: str, sql: str, kind: str, predicates: dict[str, Predicate]):
         raise CatalogError(f"{name}: empty {kind}")
 
 
+def insert_target(sql: str) -> tuple[str | None, str]:
+    """Read the optional schema and table after INTO using the same SQL lexer."""
+    tokens = (
+        t[0]
+        for t in _TOKEN.finditer(sql)
+        if t.lastgroup != "comment" and not t[0].isspace()
+    )
+
+    def identifier():
+        text = next(tokens, None)
+        if not text:
+            raise CatalogError("missing INSERT target")
+        if text[0] in "'\"`[":
+            return text[1:-1].replace(text[-1] * 2, text[-1])
+        return text
+
+    for token in tokens:
+        if token.upper() == "INTO":
+            first = identifier()
+            if next(tokens, None) == ".":
+                return first, identifier()
+            return None, first
+    raise CatalogError("expected INSERT INTO")
+
+
 def predicate(name: str, sql: str) -> Predicate:
-    parts = tuple(_parse(name, sql, "predicate", {}))
+    parts = tuple(_parse(name, sql, "predicate", {}, set()))
     if None not in parts:
         raise CatalogError(f"{name}: predicate requires {{alias}}")
     return parts
@@ -185,6 +215,7 @@ def predicate(name: str, sql: str) -> Predicate:
 class Fragment:
     parts: tuple[str | Bind | Slot, ...]
     binds: dict[str, bool]
+    outer: frozenset[str]
 
     def render(self, name, values, *, filters=(), order="", page=None):
         sql, params = [], []
@@ -212,7 +243,9 @@ def fragment(name, sql, kind, predicates, *, prefix=None) -> Fragment:
     parts = list(prefix.parts) + ["\n"] if prefix else []
     binds = dict(prefix.binds) if prefix else {}
     text = []
-    for part in _parse(name, sql, kind, predicates):
+    # Keep CTE and subquery clauses out of the outer write guard.
+    outer = set()
+    for part in _parse(name, sql, kind, predicates, outer):
         if isinstance(part, str):
             text.append(part)
             continue
@@ -224,4 +257,4 @@ def fragment(name, sql, kind, predicates, *, prefix=None) -> Fragment:
         parts.extend(("".join(text), part))
         text.clear()
     parts.append("".join(text))
-    return Fragment(tuple(parts), binds)
+    return Fragment(tuple(parts), binds, frozenset(outer))

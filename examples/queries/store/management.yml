@@ -1,0 +1,25 @@
+create:
+  operation: insert
+  sql: |
+    INSERT INTO orders (tenant_id, customer_id, total_cents)
+    VALUES (:tenant_id, :customer_id, :total_cents)
+
+add_item:
+  operation: insert
+  sql: |
+    INSERT INTO order_items (order_id, product_id, quantity)
+    VALUES (:order_id, :product_id, :quantity)
+
+revise_total:
+  operation: update
+  result: row
+  sql: |
+    UPDATE orders AS o SET total_cents = :total_cents
+    WHERE {{use:visible(o)}} AND o.id = :id
+    RETURNING id, total_cents
+
+remove:
+  operation: delete
+  sql: |
+    DELETE FROM orders AS o
+    WHERE {{use:visible(o)}} AND o.id = :id
