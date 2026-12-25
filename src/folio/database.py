@@ -1,13 +1,14 @@
-"""Run named SQLite statements on the application's connection."""
+"""Run named statements on the application's connection."""
 
-import sqlite3
 from collections.abc import Iterable, Mapping
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 
+from .adapters import adapter_for
 from .catalog import Catalog
 from .compiler import Query
 from .errors import BindError, ExecutionError, ResultError
+from .spec import QuerySpec, resolve
 from .statement import Statement
 
 
@@ -26,25 +27,33 @@ class WriteResult:
 class Database:
     def __init__(
         self,
-        connection: sqlite3.Connection,
+        connection,
         catalog: Catalog,
         *,
         read_only: bool = False,
     ):
         self.connection = connection
-        self.catalog = catalog
+        self._adapter = adapter_for(connection)
+        self.catalog = catalog.for_dialect(self._adapter.dialect)
+        self._streaming = False
         self.read_only = read_only
 
-    def run(self, name: str, /, **params: object):
+    def run(self, name: str | QuerySpec, /, **params: object):
         """Return a Result, an optional row or a single value as declared in YAML."""
-        query = self.catalog.compile(name, **params)
+        spec = name if isinstance(name, QuerySpec) else None
+        name, params = resolve(name, params)
+        query = self.catalog._lookup(name).bind(params)
         if query.operation != "select":
             raise BindError(f"{name}: use execute for writes")
-        return self._fetch(name, query)
+        result = self._fetch(name, query)
+        return spec.transform(result, self) if spec is not None else result
 
-    def count(self, name: str, /, **params: object) -> int:
+    def count(self, name: str | QuerySpec, /, **params: object) -> int:
         """Execute only the explicit count query for a listing."""
-        return self._total(name, self.catalog.compile_count(name, **params))
+        name, params = resolve(name, params)
+        return self._total(
+            name, self.catalog._lookup(name).bind(params, count_only=True)
+        )
 
     def _write_statement(self, name: str) -> Statement:
         if self.read_only:
@@ -52,21 +61,27 @@ class Database:
         statement = self.catalog._lookup(name)
         if statement.operation == "select":
             raise BindError(f"{name}: use run for reads")
+        if statement.result and self._adapter.dialect == "mysql":
+            raise BindError(f"{name}: MySQL does not support RETURNING")
         return statement
 
-    def execute(self, name: str, /, **params: object):
+    def execute(self, name: str | QuerySpec, /, **params: object):
         """Run one write, returning metadata or the declared RETURNING shape."""
+        spec = name if isinstance(name, QuerySpec) else None
+        name, params = resolve(name, params)
         statement = self._write_statement(name)
         query = statement.bind(params)
         with self.transaction():
             if query.result:
-                return self._fetch(name, query)
-            with self._cursor(name) as cursor:
-                count = _write(cursor, query)
-                last_id = None
-                if count and statement.target:
-                    last_id = _insert_id(cursor, *statement.target)
-                return WriteResult(count, last_id)
+                result = self._fetch(name, query)
+            else:
+                with self._cursor(name) as cursor:
+                    count = self._adapter.write(cursor, query)
+                    last_id = None
+                    if count and query.operation == "insert":
+                        last_id = self._adapter.insert_id(cursor, statement)
+                    result = WriteResult(count, last_id)
+            return spec.transform(result, self) if spec is not None else result
 
     def execute_many(
         self, name: str, rows: Iterable[Mapping[str, object]]
@@ -84,38 +99,50 @@ class Database:
             return WriteResult(0)
         # Collection binds can produce different SQL lengths within one batch.
         with self.transaction(), self._cursor(name) as cursor:
-            return WriteResult(sum(_write(cursor, query) for query in queries))
+            return WriteResult(
+                sum(self._adapter.write(cursor, query) for query in queries)
+            )
 
     @contextmanager
     def transaction(self):
         """Commit the outermost scope, or nest inside an existing transaction."""
-        # SQLite resolves repeated savepoint names to the innermost active one.
-        self._control("SAVEPOINT folio")
-        try:
+        self._check_available()
+        with self._adapter.errors("transaction"), self._adapter.transaction():
             yield self
-            self._control("RELEASE folio")
-        except BaseException:
-            # A SQLite conflict policy may already have rolled back the transaction.
-            if self.connection.in_transaction:
-                self._control("ROLLBACK TO folio")
-                self._control("RELEASE folio")
-            raise
 
-    def _control(self, sql: str):
-        with self._cursor("transaction") as cursor:
-            cursor.execute(sql)
+    def _check_available(self):
+        if self._streaming:
+            raise ExecutionError("close the active stream before reusing the database")
 
     @contextmanager
-    def _cursor(self, name: str):
-        try:
-            with closing(self.connection.cursor()) as cursor:
-                # Override application row factories only for this cursor.
-                cursor.row_factory = None
-                yield cursor
-        except sqlite3.Error as exc:
-            # Driver diagnostics may contain values supplied by the caller.
-            code = getattr(exc, "sqlite_errorname", type(exc).__name__)
-            raise ExecutionError(f"{name}: {code}") from None
+    def _cursor(self, name: str, *, stream=False):
+        self._check_available()
+        with (
+            self._adapter.errors(name),
+            closing(self._adapter.cursor(stream)) as cursor,
+        ):
+            yield cursor
+
+    @contextmanager
+    def cursor(self, name: str | QuerySpec, /, **params: object):
+        """Yield a bounded-memory iterator of dictionaries within a with block."""
+        name, params = resolve(name, params)
+        query = self.catalog._lookup(name).bind(params)
+        if query.operation != "select" or query.result != "rows" or query.count:
+            raise BindError(f"{name}: streaming requires a rows read without totals")
+        # PostgreSQL named cursors live inside a transaction.
+        scope = (
+            self.transaction() if self._adapter.dialect == "postgres" else nullcontext()
+        )
+        with scope, self._cursor(name, stream=True) as cursor:
+            cursor.execute(query.sql, query.params)
+            columns = _columns(name, cursor)
+            self._streaming = True
+            try:
+                with closing(_stream(cursor, columns)) as rows:
+                    yield rows
+            finally:
+                self._streaming = False
 
     def _total(self, name: str, query: Query) -> int:
         value = self._fetch(f"{name}.count", query)
@@ -126,9 +153,7 @@ class Database:
     def _fetch(self, name: str, query: Query):
         with self._cursor(name) as cursor:
             cursor.execute(query.sql, query.params)
-            columns = [column[0] for column in cursor.description]
-            if len(columns) != len(set(columns)):
-                raise ResultError(f"{name}: duplicate column names")
+            columns = _columns(name, cursor)
             if query.result == "rows":
                 rows = [dict(zip(columns, row, strict=True)) for row in cursor]
                 total = self._total(name, query.count) if query.count else None
@@ -144,25 +169,14 @@ class Database:
             return rows[0][0]
 
 
-def _write(cursor: sqlite3.Cursor, query: Query) -> int:
-    cursor.execute(query.sql, query.params)
-    if cursor.description:
-        # PRAGMA count_changes produces a row that delays the final rowcount.
-        cursor.fetchall()
-    # Python's sqlite3 reports -1 for DML prefixed with WITH.
-    if cursor.rowcount == -1:
-        return cursor.execute("SELECT changes()").fetchone()[0]
-    return cursor.rowcount
+def _columns(name, cursor):
+    columns = [column[0] for column in cursor.description]
+    if len(columns) != len(set(columns)):
+        raise ResultError(f"{name}: duplicate column names")
+    return columns
 
 
-def _insert_id(cursor: sqlite3.Cursor, schema: str | None, table: str) -> int | None:
-    # WITHOUT ROWID inserts leave lastrowid set to an unrelated previous insert.
-    # Only expose it when SQLite can confirm an unambiguous rowid table.
-    if sqlite3.sqlite_version_info < (3, 37):
-        return None
-    rowid = cursor.lastrowid
-    matches = cursor.execute(
-        "SELECT wr FROM pragma_table_list(?) WHERE (? IS NULL OR schema = ? COLLATE NOCASE)",
-        (table, schema, schema),
-    ).fetchall()
-    return rowid if matches == [(0,)] else None
+def _stream(cursor, columns):
+    while batch := cursor.fetchmany(256):
+        for row in batch:
+            yield dict(zip(columns, row, strict=True))

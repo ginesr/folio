@@ -8,6 +8,7 @@ import yaml
 
 from .compiler import IDENTIFIER, Predicate, Query, predicate
 from .errors import CatalogError
+from .spec import QuerySpec, resolve
 from .statement import Statement, statement
 
 
@@ -42,11 +43,18 @@ def _load(path: Path) -> dict:
 class Catalog:
     """Resolve dotted names relative to a trusted directory of YAML files."""
 
-    def __init__(self, root: str | Path):
+    def __init__(self, root: str | Path, *, dialect: str = "sqlite"):
+        if dialect not in ("sqlite", "postgres", "mysql"):
+            raise CatalogError(f"unsupported SQL dialect: {dialect}")
+        self.dialect = dialect
         self._root = Path(root).resolve()
         if not self._root.is_dir():
             raise CatalogError(f"missing catalog directory: {root}")
         self._files: dict[str, dict[str, Statement]] = {}
+
+    def for_dialect(self, dialect: str) -> "Catalog":
+        """Keep dialect-specific compiled statements separate across connections."""
+        return self if dialect == self.dialect else Catalog(self._root, dialect=dialect)
 
     @cached_property
     def _predicates(self) -> dict[str, Predicate]:
@@ -56,7 +64,7 @@ class Catalog:
         if not path.exists():
             return {}
         return {
-            key: predicate(f"_predicates.{key}", sql)
+            key: predicate(f"_predicates.{key}", sql, self.dialect)
             for key, sql in _load(path).items()
         }
 
@@ -71,17 +79,19 @@ class Catalog:
                     raise CatalogError(f"unexpected symlink: {path}")
             # Publish only complete files. A broken sibling invalidates the whole file.
             self._files[domain] = {
-                key: statement(f"{domain}.{key}", entry, self._predicates)
+                key: statement(f"{domain}.{key}", entry, self._predicates, self.dialect)
                 for key, entry in _load(path).items()
             }
         return self._files[domain]
 
-    def compile(self, name: str, /, **params: object) -> Query:
+    def compile(self, name: str | QuerySpec, /, **params: object) -> Query:
         """Bind values to one statement, leaving transaction control to the caller."""
+        name, params = resolve(name, params)
         return self._lookup(name).bind(params)
 
-    def compile_count(self, name: str, /, **params: object) -> Query:
+    def compile_count(self, name: str | QuerySpec, /, **params: object) -> Query:
         """Bind the explicit count with the same filters as the listing."""
+        name, params = resolve(name, params)
         return self._lookup(name).bind(params, count_only=True)
 
     def _lookup(self, name: str) -> Statement:

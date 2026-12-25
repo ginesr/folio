@@ -5,13 +5,21 @@ build-backend = "hatchling.build"
 [project]
 name = "folio-sql"
 version = "0.1.0"
-description = "Compile named SQL queries and shared predicates from YAML for Python."
+description = "Run YAML SQL catalogs on SQLite, PostgreSQL and MySQL with optional typed specs."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["PyYAML>=6.0.1"]
 
 [project.urls]
 Repository = "https://github.com/ginesr/folio"
+
+[project.optional-dependencies]
+postgres = [
+    "psycopg[binary]>=3.2,<4",
+]
+mysql = [
+    "pymysql[rsa]>=1.1,<2",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/folio"]

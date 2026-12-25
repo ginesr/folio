@@ -7,20 +7,39 @@ from enum import Enum
 from .errors import BindError, CatalogError
 
 IDENTIFIER = r"[a-z][a-z0-9_]*"
-_TOKEN = re.compile(
-    rf"""
-    (?P<comment> --[^\n]* | /\*(?![!+]).*?\*/ )
-  | (?P<quoted> '(?:''|[^'])*' | "(?:""|[^"])*" | `(?:``|[^`])*` | \[[^\]]*\] )
-  | (?P<slot> ^[ \t]*\{{\{{(?:filters|order|page)\}}\}}[ \t]*$ )
+
+
+def _lexer(dialect: str):
+    comment = r"--[^\n]*"
+    quoted = r"""'(?:''|[^'])*' | "(?:""|[^"])*" """
+    extra = ""
+    invalid = r"""['"`\[\]{}:;?@$]"""
+    if dialect == "mysql":
+        comment = r"(?:--(?=\s|$)|\#)[^\n]*"
+        quoted = r"""'(?:\\.|''|[^'\\])*' | "(?:\\.|""|[^"\\])*" | `(?:``|[^`])*` """
+    elif dialect == "postgres":
+        quoted += r""" | [Ee]'(?:\\.|''|[^'\\])*' | (?P<tag>\$(?:[a-zA-Z_]\w*)?\$).*?(?P=tag) """
+        extra = r""" (?P<operator> :: | \? | \[ | \] | @> | <@ ) | """
+    else:
+        quoted += r""" | `(?:``|[^`])*` | \[[^\]]*\] """
+    return re.compile(
+        rf"""
+    (?P<comment> {comment} | /\*(?![!+]).*?\*/ )
+  | (?P<quoted> {quoted} )
+  | {extra}
+    (?P<slot> ^[ \t]*\{{\{{(?:filters|order|page)\}}\}}[ \t]*$ )
   | (?P<use> \{{\{{use:(?P<rule>{IDENTIFIER})\((?P<table>{IDENTIFIER})\)\}}\}} )
   | (?P<alias> \{{alias\}} )
   | (?P<bind> :(?P<key>{IDENTIFIER})(?![\w.])(?P<many>\[\])? )
-  | (?P<invalid> /\* | ['"`\[\]{{}}:;?@$] )
+  | (?P<invalid> /\* | {invalid} )
   | (?P<word> \w+ )
   | (?P<other> [ \t]+ | . )
     """,
-    re.VERBOSE | re.DOTALL | re.MULTILINE,
-)
+        re.VERBOSE | re.DOTALL | re.MULTILINE,
+    )
+
+
+_TOKENS = {d: _lexer(d) for d in ("sqlite", "postgres", "mysql")}
 _CLAUSES = {
     "JOIN",
     "FROM",
@@ -56,7 +75,7 @@ class Bind:
     key: str
     many: bool
 
-    def render(self, name: str, values: dict[str, object]):
+    def render(self, name: str, values: dict[str, object], marker: str):
         if self.key not in values:
             raise BindError(f"{name}: missing parameter {self.key!r}")
         value = values[self.key]
@@ -70,7 +89,7 @@ class Bind:
             items = (value,)
         if any(isinstance(item, (list, tuple, set, dict)) for item in items):
             raise BindError(f"{name}: {self.key!r} requires scalar values")
-        return ", ".join(["?"] * len(items)), items
+        return ", ".join([marker] * len(items)), items
 
 
 # None marks a visible {alias} token, never text inside a comment or literal.
@@ -96,7 +115,12 @@ def _validate_slot(name, kind, slot, depth, outer, slots):
 
 
 def _parse(
-    name: str, sql: str, kind: str, predicates: dict[str, Predicate], outer: set[str]
+    name: str,
+    sql: str,
+    kind: str,
+    predicates: dict[str, Predicate],
+    outer: set[str],
+    dialect: str,
 ):
     if not isinstance(sql, str) or not sql.strip():
         raise CatalogError(f"{name}: expected nonempty SQL for {kind}")
@@ -106,7 +130,7 @@ def _parse(
     slots = set()
     first = True
     depth = 0
-    for token in _TOKEN.finditer(sql.strip()):
+    for token in _TOKENS[dialect].finditer(sql.strip()):
         text = token[0]
         if kind == "sort" and token.lastgroup == "comment":
             raise CatalogError(f"{name}: unexpected comment in sort expression")
@@ -183,7 +207,7 @@ def insert_target(sql: str) -> tuple[str | None, str]:
     """Read the optional schema and table after INTO using the same SQL lexer."""
     tokens = (
         t[0]
-        for t in _TOKEN.finditer(sql)
+        for t in _TOKENS["sqlite"].finditer(sql)
         if t.lastgroup != "comment" and not t[0].isspace()
     )
 
@@ -204,8 +228,8 @@ def insert_target(sql: str) -> tuple[str | None, str]:
     raise CatalogError("expected INSERT INTO")
 
 
-def predicate(name: str, sql: str) -> Predicate:
-    parts = tuple(_parse(name, sql, "predicate", {}, set()))
+def predicate(name: str, sql: str, dialect: str) -> Predicate:
+    parts = tuple(_parse(name, sql, "predicate", {}, set(), dialect))
     if None not in parts:
         raise CatalogError(f"{name}: predicate requires {{alias}}")
     return parts
@@ -216,36 +240,38 @@ class Fragment:
     parts: tuple[str | Bind | Slot, ...]
     binds: dict[str, bool]
     outer: frozenset[str]
+    marker: str
 
     def render(self, name, values, *, filters=(), order="", page=None):
         sql, params = [], []
         for part in self.parts:
             if isinstance(part, str):
-                sql.append(part)
+                sql.append(part if self.marker == "?" else part.replace("%", "%%"))
             elif part == Slot.FILTERS:
                 for block in filters:
                     text, args = block.render(name, values)
                     sql.append(text + "\n")
                     params.extend(args)
             elif part == Slot.ORDER:
-                sql.append(order)
+                sql.append(order if self.marker == "?" else order.replace("%", "%%"))
             elif part == Slot.PAGE:
-                sql.append("LIMIT ? OFFSET ?")
+                assert page is not None  # Checked before rendering either query.
+                sql.append(f"LIMIT {self.marker} OFFSET {self.marker}")
                 params.extend((page.size, page.offset))
             else:
-                text, args = part.render(name, values)
+                text, args = part.render(name, values, self.marker)
                 sql.append(text)
                 params.extend(args)
         return "".join(sql), tuple(params)
 
 
-def fragment(name, sql, kind, predicates, *, prefix=None) -> Fragment:
+def fragment(name, sql, kind, predicates, dialect, *, prefix=None) -> Fragment:
     parts = list(prefix.parts) + ["\n"] if prefix else []
     binds = dict(prefix.binds) if prefix else {}
     text = []
     # Keep CTE and subquery clauses out of the outer write guard.
     outer = set()
-    for part in _parse(name, sql, kind, predicates, outer):
+    for part in _parse(name, sql, kind, predicates, outer, dialect):
         if isinstance(part, str):
             text.append(part)
             continue
@@ -257,4 +283,6 @@ def fragment(name, sql, kind, predicates, *, prefix=None) -> Fragment:
         parts.extend(("".join(text), part))
         text.clear()
     parts.append("".join(text))
-    return Fragment(tuple(parts), binds, frozenset(outer))
+    return Fragment(
+        tuple(parts), binds, frozenset(outer), "?" if dialect == "sqlite" else "%s"
+    )

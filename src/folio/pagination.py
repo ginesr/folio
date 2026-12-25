@@ -22,7 +22,7 @@ class Page:
         if type(self.with_total) is not bool:
             raise BindError("with_total must be a boolean")
         if self.offset > 2**63 - 1:
-            raise BindError("page offset exceeds SQLite's integer range")
+            raise BindError("page offset exceeds the signed 64-bit range")
 
     @property
     def offset(self) -> int:

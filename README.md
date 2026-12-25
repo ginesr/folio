@@ -1,9 +1,9 @@
 # Folio
 
 Write SQL in YAML and call it by name from Python. Use Folio to run SQL
-against an existing SQLite connection or compile SQL and bound parameters for
-your own code. Folio supports CTEs, shared predicates, optional filters, sorting,
-pagination, writes and transactions.
+on an existing SQLite, PostgreSQL or MySQL connection. Keep SQL in the catalog
+and choose between plain keyword arguments and typed dataclass specs. You can
+also compile SQL and bound parameters without opening a connection.
 
 ## Install
 
@@ -21,6 +21,43 @@ python -m pip install ./folio
 
 The distribution is `folio-sql` and the import is `folio`. Install from the
 repository or a local path. The `folio` distribution on PyPI is an unrelated project.
+
+## Choose a driver
+
+SQLite uses Python's `sqlite3`. Install only the extras you use. From a local
+checkout, run one of the following in your application environment.
+
+```sh
+python -m pip install './folio[postgres]'
+python -m pip install './folio[mysql]'
+```
+
+```python
+import os
+import psycopg
+from folio import Catalog, Database
+
+with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as connection:
+    db = Database(connection, Catalog("queries"))
+    customer = db.run("customers.find", id=42)
+```
+
+For MySQL, pass a synchronous `pymysql.connect(...)` connection in the same
+way. Folio detects the driver. Use the SQL dialect of your server in YAML.
+Folio translates named binds, including those in CTEs, filters and shared
+predicates. It leaves database functions and operators in your SQL.
+
+| Connection | Compile-only dialect | Driver parameters | Generated keys |
+| --- | --- | --- | --- |
+| `sqlite3` | `sqlite` (default) | `?` | `last_id` or `RETURNING` |
+| psycopg 3 | `postgres` | `%s` | `RETURNING id` |
+| PyMySQL | `mysql` | `%s` | `last_id` for an auto-increment insert |
+
+For compile-only use, select the dialect explicitly, for example
+`Catalog("queries", dialect="postgres")`. When compiling through an existing
+`Database`, use `db.catalog.compile(...)`. Pass the resulting SQL and parameter
+tuple together to the driver, including an empty tuple. Write ordinary percent
+signs in YAML. Folio escapes literal percent signs for the two `%s` drivers.
 
 ## A first query
 
@@ -61,7 +98,7 @@ Folio closes its cursors and leaves the connection's row factory unchanged.
 | `value` | Exactly one cell, including `None` for SQL NULL |
 
 Use unique column names or aliases. Duplicate names and invalid result shapes
-raise `ResultError`. SQLite failures raise `ExecutionError` with the statement
+raise `ResultError`. Driver failures raise `ExecutionError` with the statement
 name and error code.
 
 ## Shared predicates
@@ -175,9 +212,57 @@ For SQL only, `catalog.compile()` accepts the same controls and returns the
 optional count query in `query.count`. Use `catalog.compile_count()` or
 `db.count()` with just the filter and fixed parameters.
 
+## Typed specs and streaming
+
+Use a dataclass when a query needs application validation or derived inputs.
+This example uses the `store.orders.search` listing above.
+
+```python
+from dataclasses import dataclass
+from folio import UNSET, Page, QuerySpec, Unset
+
+@dataclass(frozen=True)
+class SearchOrders(QuerySpec):
+    statement = "store.orders.search"
+    scope = ("tenant_id",)
+
+    tenant_id: int
+    minimum: int | Unset = UNSET
+
+    def validate(self):
+        if self.minimum is not UNSET and self.minimum < 0:
+            raise ValueError("minimum must be nonnegative")
+
+criteria = SearchOrders(tenant_id=7, minimum=1000)
+page = db.run(criteria, page=Page(1, 25))
+total = db.count(criteria)
+
+with db.cursor(criteria, page=Page(1, 25)) as rows:
+    for order in rows:
+        print(order["id"])
+```
+
+Annotations support static type checking. Put runtime rules in `validate()`.
+`UNSET` omits an input, while an explicit `None` binds SQL NULL. Pass
+`page` and `sort` separately. The spec supplies all other parameters.
+
+- `prepare_binds(self, values)` returns a mapping of SQL parameters. Required
+  `scope` fields must be present, non-null and unchanged.
+- `transform(self, result, db)` runs on the materialized result of `run` or
+  `execute`. Inside it, `self.read(db, "store.orders.revenue")` forwards the
+  same tenant scope to a related read. The application supplies trusted scope.
+- Counts and streams skip transformation. `execute_many` accepts the statement
+  name and an iterable of mappings.
+
+Streaming works for `rows` reads without totals. For an unpaged export use
+a query without `{{page}}` and omit the `Page` argument. Folio fetches up to
+256 rows at a time with a SQLite cursor, a PostgreSQL named cursor inside a
+transaction or a PyMySQL unbuffered cursor. Keep the connection dedicated to
+the stream until the `with` block exits. Even an early exit closes the cursor.
+
 ## Writes and transactions
 
-Declare `operation` on each write. It defaults to `select` and must match the
+This example targets SQLite. Declare `operation` on each write. It defaults to `select` and must match the
 SQL verb. Put these statements in `queries/store/management.yml` alongside the
 shared `visible` predicate defined earlier.
 
@@ -235,7 +320,7 @@ print(items.rowcount, updated)
   ambiguous targets, `WITHOUT ROWID` tables, skipped inserts, `DO UPDATE`
   upserts, other operations and batches.
 - **RETURNING** uses the same `rows`, `row` and `value` shapes as reads on
-  SQLite 3.35+. Use `RETURNING id` and `result: value` for an explicit key.
+  PostgreSQL and SQLite 3.35+. MySQL rejects `RETURNING` before execution. Use `RETURNING id` and `result: value` for an explicit key.
   A shape error rolls back the write.
 - **Batches** accept an iterable of mappings. Folio binds every item before
   executing the batch and returns the combined row count. Empty batches affect
@@ -246,6 +331,12 @@ print(items.rowcount, updated)
   active transaction, Folio uses a savepoint and leaves the outer commit to
   its owner. Nested blocks work the same way. Avoid SQLite's `OR ROLLBACK`
   conflict policy when you need to preserve an outer transaction.
+
+For PostgreSQL, Folio uses psycopg's transaction context. An existing
+transaction, including one started by a prior read, remains caller-owned.
+For MySQL, use transactional tables such as InnoDB. With PyMySQL autocommit
+disabled, the caller commits or rolls back. With autocommit enabled, Folio
+manages the outermost transaction unless the application started one.
 
 Updates and deletes require an outer `WHERE`. Only add `allow_all: true` to a
 definition when a full-table change is intentional. This check verifies the
@@ -284,6 +375,15 @@ under application control and use database permissions to restrict access.
 uv run examples/latest.py
 uv run examples/writes.py
 uv run python -m unittest discover -s tests
+```
+
+The default run skips integration tests without their connection settings.
+For a full run, set `FOLIO_POSTGRES_DSN` to a psycopg connection string and
+`FOLIO_MYSQL_URL` to a `mysql://user:password@host:port/database` URL for
+dedicated test databases. The tests use connection-local temporary tables.
+
+```sh
+uv run --all-extras python -m unittest discover -s tests
 ```
 
 The [read example](examples/latest.py) builds an in-memory SQLite database. It prints

@@ -21,8 +21,16 @@ class Statement:
 
     def bind(self, params: dict[str, object], *, count_only=False) -> Query:
         # Plain :page and :sort binds remain valid on queries without controls.
-        page = params.pop("page") if isinstance(params.get("page"), Page) else None
-        sort = params.pop("sort") if isinstance(params.get("sort"), Sort) else None
+        page = params.get("page")
+        sort = params.get("sort")
+        if isinstance(page, Page):
+            del params["page"]
+        else:
+            page = None
+        if isinstance(sort, Sort):
+            del params["sort"]
+        else:
+            sort = None
         if count_only:
             if page or sort:
                 raise BindError(f"{self.name}: count takes no page or sort")
@@ -63,7 +71,7 @@ class Statement:
         return Query(sql, args, self.result, total, self.operation)
 
 
-def _sorting(name, entry, ordered):
+def _sorting(name, entry, ordered, dialect):
     if not ordered:
         if "sort" in entry or "default_sort" in entry:
             raise CatalogError(f"{name}: missing order slot")
@@ -72,7 +80,7 @@ def _sorting(name, entry, ordered):
     if not isinstance(expressions, dict) or not expressions:
         raise CatalogError(f"{name}: expected sort mapping")
     for key, expr in expressions.items():
-        fragment(f"{name}.sort.{key}", expr, "sort", {})
+        fragment(f"{name}.sort.{key}", expr, "sort", {}, dialect)
     terms = entry.get("default_sort")
     if not isinstance(terms, list) or not all(isinstance(term, str) for term in terms):
         raise CatalogError(f"{name}: expected default_sort list")
@@ -88,7 +96,9 @@ def _sorting(name, entry, ordered):
     return expressions, defaults
 
 
-def statement(name: str, entry: dict, predicates: dict[str, Predicate]) -> Statement:
+def statement(
+    name: str, entry: dict, predicates: dict[str, Predicate], dialect: str
+) -> Statement:
     if not isinstance(entry, dict) or "sql" not in entry:
         raise CatalogError(f"{name}: expected a mapping with sql")
     operation = entry.get("operation", "select")
@@ -103,8 +113,14 @@ def statement(name: str, entry: dict, predicates: dict[str, Predicate]) -> State
     if unknown:
         raise CatalogError(f"{name}: unknown field {min(unknown)!r} for {operation}")
 
-    cte = fragment(name, entry["with"], "WITH", predicates) if "with" in entry else None
-    sql = fragment(name, entry["sql"], operation.upper(), predicates, prefix=cte)
+    cte = (
+        fragment(name, entry["with"], "WITH", predicates, dialect)
+        if "with" in entry
+        else None
+    )
+    sql = fragment(
+        name, entry["sql"], operation.upper(), predicates, dialect, prefix=cte
+    )
     result = entry.get("result", "rows")
     if result not in ("rows", "row", "value"):
         raise CatalogError(f"{name}: invalid result for statement")
@@ -126,7 +142,12 @@ def statement(name: str, entry: dict, predicates: dict[str, Predicate]) -> State
                 raise CatalogError(f"{name}: result requires RETURNING")
             result = None
         target = None
-        if operation == "insert" and not result and "UPDATE" not in sql.outer:
+        if (
+            dialect == "sqlite"
+            and operation == "insert"
+            and not result
+            and "UPDATE" not in sql.outer
+        ):
             target = insert_target(entry["sql"])
         return Statement(name, sql, result, operation=operation, target=target)
 
@@ -134,14 +155,14 @@ def statement(name: str, entry: dict, predicates: dict[str, Predicate]) -> State
     ordered = Slot.ORDER in sql.parts
     if result != "rows" and (paged or ordered):
         raise CatalogError(f"{name}: invalid result for statement")
-    expressions, defaults = _sorting(name, entry, ordered)
+    expressions, defaults = _sorting(name, entry, ordered, dialect)
 
     count = None
     if "count" in entry:
         if not paged:
             raise CatalogError(f"{name}: count requires pagination")
         count = fragment(
-            f"{name}.count", entry["count"], "count", predicates, prefix=cte
+            f"{name}.count", entry["count"], "count", predicates, dialect, prefix=cte
         )
         if count.binds != sql.binds:
             raise CatalogError(f"{name}: count parameters differ from sql")
@@ -155,7 +176,7 @@ def statement(name: str, entry: dict, predicates: dict[str, Predicate]) -> State
         if query and (Slot.FILTERS in query.parts) != bool(definitions):
             raise CatalogError(f"{name}: filters must match the slots in sql and count")
     for key, text in sorted(definitions.items()):
-        block = fragment(f"{name}.filters.{key}", text, "filter", predicates)
+        block = fragment(f"{name}.filters.{key}", text, "filter", predicates, dialect)
         if not block.binds or used.intersection(block.binds):
             raise CatalogError(f"{name}: filter {key!r} needs its own parameters")
         used.update(block.binds)
