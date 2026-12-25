@@ -6,8 +6,8 @@ from pathlib import Path
 
 import yaml
 
-from .compiler import IDENTIFIER, Predicate, Query, predicate
-from .errors import CatalogError
+from .compiler import DIALECTS, IDENTIFIER, Predicate, Query, predicate
+from .errors import BindError, CatalogError
 from .spec import QuerySpec, resolve
 from .statement import Statement, statement
 
@@ -33,7 +33,8 @@ class _Loader(yaml.SafeLoader):
 def _load(path: Path) -> dict:
     try:
         data = yaml.load(path.read_text(encoding="utf-8"), Loader=_Loader)
-    except (OSError, UnicodeError, yaml.YAMLError, CatalogError) as exc:
+    # PyYAML can raise ValueError directly when converting timestamp-like scalars.
+    except (OSError, ValueError, yaml.YAMLError, CatalogError) as exc:
         raise CatalogError(f"{path}: {exc}") from exc
     if not isinstance(data, dict) or not data:
         raise CatalogError(f"{path}: expected one nonempty mapping")
@@ -44,7 +45,7 @@ class Catalog:
     """Resolve dotted names relative to a trusted directory of YAML files."""
 
     def __init__(self, root: str | Path, *, dialect: str = "sqlite"):
-        if dialect not in ("sqlite", "postgres", "mysql"):
+        if dialect not in DIALECTS:
             raise CatalogError(f"unsupported SQL dialect: {dialect}")
         self.dialect = dialect
         self._root = Path(root).resolve()
@@ -63,10 +64,14 @@ class Catalog:
             raise CatalogError(f"unexpected symlink: {path}")
         if not path.exists():
             return {}
-        return {
-            key: predicate(f"_predicates.{key}", sql, self.dialect)
-            for key, sql in _load(path).items()
-        }
+        definitions = _load(path)
+        try:
+            return {
+                key: predicate(f"_predicates.{key}", sql, self.dialect)
+                for key, sql in definitions.items()
+            }
+        except CatalogError as exc:
+            raise CatalogError(f"{path}: {exc}") from exc
 
     def _file(self, domain: str) -> dict[str, Statement]:
         if domain not in self._files:
@@ -78,10 +83,15 @@ class Catalog:
                 if path.is_symlink():
                     raise CatalogError(f"unexpected symlink: {path}")
             # Publish only complete files. A broken sibling invalidates the whole file.
-            self._files[domain] = {
-                key: statement(f"{domain}.{key}", entry, self._predicates, self.dialect)
-                for key, entry in _load(path).items()
-            }
+            entries = _load(path)
+            predicates = self._predicates
+            try:
+                self._files[domain] = {
+                    key: statement(f"{domain}.{key}", entry, predicates, self.dialect)
+                    for key, entry in entries.items()
+                }
+            except CatalogError as exc:
+                raise CatalogError(f"{path}: {exc}") from exc
         return self._files[domain]
 
     def compile(self, name: str | QuerySpec, /, **params: object) -> Query:
@@ -107,7 +117,7 @@ class Catalog:
         """Load the full catalog and return all statement names in sorted order."""
         _ = self._predicates
         names = []
-        for path in self._root.rglob("*"):
+        for path in sorted(self._root.rglob("*")):
             if path.is_symlink():
                 raise CatalogError(f"unexpected symlink: {path}")
             if path.is_dir() or path.suffix.lower() not in {".yml", ".yaml"}:
@@ -120,5 +130,11 @@ class Catalog:
             ):
                 raise CatalogError(f"invalid catalog path: {path}")
             domain = ".".join(parts)
-            names.extend(f"{domain}.{key}" for key in self._file(domain))
+            # A full check covers even statements that normal lazy lookup never runs.
+            for query in self._file(domain).values():
+                try:
+                    query.check_dialect(self.dialect)
+                except BindError as exc:
+                    raise CatalogError(f"{path}: {exc}") from exc
+                names.append(query.name)
         return sorted(names)

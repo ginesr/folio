@@ -39,7 +39,8 @@ def _lexer(dialect: str):
     )
 
 
-_TOKENS = {d: _lexer(d) for d in ("sqlite", "postgres", "mysql")}
+DIALECTS = ("sqlite", "postgres", "mysql")
+_TOKENS = {d: _lexer(d) for d in DIALECTS}
 _CLAUSES = {
     "JOIN",
     "FROM",

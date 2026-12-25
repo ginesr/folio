@@ -19,6 +19,10 @@ class Statement:
     operation: str = "select"
     target: tuple[str | None, str] | None = None
 
+    def check_dialect(self, dialect: str) -> None:
+        if dialect == "mysql" and self.operation != "select" and self.result:
+            raise BindError(f"{self.name}: MySQL does not support RETURNING")
+
     def bind(self, params: dict[str, object], *, count_only=False) -> Query:
         # Plain :page and :sort binds remain valid on queries without controls.
         page = params.get("page")

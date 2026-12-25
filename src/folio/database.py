@@ -61,8 +61,7 @@ class Database:
         statement = self.catalog._lookup(name)
         if statement.operation == "select":
             raise BindError(f"{name}: use run for reads")
-        if statement.result and self._adapter.dialect == "mysql":
-            raise BindError(f"{name}: MySQL does not support RETURNING")
+        statement.check_dialect(self._adapter.dialect)
         return statement
 
     def execute(self, name: str | QuerySpec, /, **params: object):
