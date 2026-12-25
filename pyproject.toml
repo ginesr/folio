@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "folio-sql"
+version = "0.1.0"
+description = "Compile named SQL queries and shared predicates from YAML for Python."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["PyYAML>=6.0.1"]
+
+[project.urls]
+Repository = "https://github.com/ginesr/folio"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/folio"]

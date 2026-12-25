@@ -1,0 +1,19 @@
+latest:
+  with: |
+    WITH ranked AS (
+      SELECT o.id, o.customer_id, o.total_cents,
+             ROW_NUMBER() OVER (
+               PARTITION BY o.customer_id ORDER BY o.created_at DESC, o.id DESC
+             ) AS position
+      FROM orders AS o
+      WHERE {{use:visible(o)}}
+        AND o.customer_id IN (:customer_ids[])
+    )
+  sql: |
+    SELECT r.id, c.name, r.total_cents
+    FROM ranked AS r
+    JOIN customers AS c ON c.id = r.customer_id
+    WHERE {{use:visible(c)}}
+      AND r.position = 1
+      AND r.total_cents >= :minimum
+    ORDER BY r.id
