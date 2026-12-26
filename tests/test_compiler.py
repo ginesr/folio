@@ -5,7 +5,7 @@ from pathlib import Path
 
 import yaml
 
-from folio import BindError, Catalog, CatalogError
+from folio import Array, BindError, Catalog, CatalogError
 
 
 class CompilerTest(unittest.TestCase):
@@ -128,3 +128,119 @@ class CompilerTest(unittest.TestCase):
         ):
             with self.subTest(rule=rule), self.assertRaises(CatalogError):
                 self.catalog("SELECT 1 WHERE {{use:visible(t)}}", rule=rule).validate()
+
+    def test_select_for_update_locking_is_dialect_checked_and_write_update_blocked(
+        self,
+    ):
+        for sql in (
+            "SELECT id FROM t WHERE id = :id FOR UPDATE",
+            "SELECT id FROM t WHERE id = :id FOR NO KEY UPDATE SKIP LOCKED",
+            "SELECT id FROM t WHERE id = :id FOR SHARE NOWAIT",
+            "SELECT id FROM t WHERE id = :id FOR KEY SHARE",
+        ):
+            with self.subTest(sql=sql):
+                self.catalog(sql)
+                pg = Catalog(self.root, dialect="postgres")
+                self.assertEqual(pg.validate(), ["items.find"])
+                self.assertEqual(pg.compile("items.find", id=1).params, (1,))
+                sqlite_cat = Catalog(self.root, dialect="sqlite")
+                with self.assertRaises(CatalogError):
+                    sqlite_cat.validate()
+                with self.assertRaises(BindError):
+                    sqlite_cat.compile("items.find", id=1)
+
+        self.catalog("SELECT id FROM t WHERE id = :id FOR UPDATE SKIP LOCKED")
+        mysql = Catalog(self.root, dialect="mysql")
+        self.assertEqual(mysql.validate(), ["items.find"])
+        self.assertEqual(mysql.compile("items.find", id=1).params, (1,))
+
+        self.catalog("SELECT id FROM t WHERE id = :id FOR NO KEY UPDATE")
+        mysql = Catalog(self.root, dialect="mysql")
+        with self.assertRaises(CatalogError):
+            mysql.validate()
+        with self.assertRaises(BindError):
+            mysql.compile("items.find", id=1)
+
+        for bad in (
+            "SELECT (UPDATE t SET x = 1)",
+            "SELECT id FROM t FOR UPDATE UPDATE t SET x = 1",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(CatalogError):
+                self.catalog(bad).validate()
+        with self.assertRaises(CatalogError):
+            self.catalog(
+                "SELECT id FROM x",
+                cte="WITH x AS (UPDATE t SET a = 1 RETURNING id)",
+            ).validate()
+
+    def test_postgres_operators_array_binds_and_merge(self):
+        (self.root / "pg.yml").write_text(
+            yaml.safe_dump(
+                {
+                    "search": {
+                        "sql": (
+                            "SELECT id FROM docs "
+                            "WHERE tsv @@ plainto_tsquery(:term) "
+                            "AND payload @? '$.tags[*] ? (@ == \"sql\")' "
+                            "AND id = ANY(:ids)"
+                        )
+                    },
+                    "sync": {
+                        "operation": "merge",
+                        "result": "rows",
+                        "sql": (
+                            "MERGE INTO items AS t USING (SELECT :id AS id) AS s "
+                            "ON t.id = s.id "
+                            "WHEN MATCHED THEN UPDATE SET name = :name "
+                            "WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, :name) "
+                            "RETURNING t.id"
+                        ),
+                    },
+                }
+            )
+        )
+        pg = Catalog(self.root, dialect="postgres")
+        self.assertEqual(pg.validate(), ["pg.search", "pg.sync"])
+        query = pg.compile("pg.search", term="folio", ids=Array([1, 2]))
+        self.assertEqual(query.params, ("folio", [1, 2]))
+        empty = pg.compile("pg.search", term="folio", ids=Array([]))
+        self.assertEqual(empty.params, ("folio", []))
+
+        with self.assertRaises(BindError):
+            pg.compile("pg.search", term="folio", ids=[1, 2])
+        for bad_array in ("abc", [1, [2]], [{"a": 1}], {1, 2}):
+            with self.subTest(bad_array=bad_array), self.assertRaises(BindError):
+                Array(bad_array)
+        with self.assertRaises(BindError):
+            self.catalog("SELECT :ids").compile("items.find", ids=Array([1]))
+        with self.assertRaises(BindError):
+            self.catalog("SELECT 1 WHERE 1 IN (:ids[])").compile(
+                "items.find", ids=Array([1])
+            )
+        (self.root / "sync.yml").write_text(
+            yaml.safe_dump(
+                {
+                    "upsert": {
+                        "operation": "merge",
+                        "result": "rows",
+                        "sql": (
+                            "MERGE INTO items AS t USING (SELECT :id AS id) AS s "
+                            "ON t.id = s.id "
+                            "WHEN MATCHED THEN UPDATE SET name = :name "
+                            "WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, :name) "
+                            "RETURNING t.id"
+                        ),
+                    }
+                }
+            )
+        )
+        for other in ("sqlite", "mysql"):
+            with self.subTest(other=other):
+                other_cat = Catalog(self.root, dialect=other)
+                with self.assertRaises(CatalogError):
+                    other_cat.validate()
+                with self.assertRaises(BindError):
+                    other_cat.compile("sync.upsert", id=1, name="x")
+        with self.assertRaises(CatalogError):
+            (self.root / "bad.yml").write_text("x: {sql: 'SELECT @id'}")
+            Catalog(self.root, dialect="postgres").validate()

@@ -2,7 +2,7 @@
 
 from dataclasses import fields, is_dataclass
 from enum import Enum
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from .errors import BindError
 from .pagination import Page, Sort
@@ -15,8 +15,8 @@ class Unset(Enum):
 UNSET = Unset.UNSET
 
 
-class QuerySpec:
-    """Subclass with @dataclass. Type annotations are for static checking."""
+class QuerySpec[R]:
+    """Subclass with @dataclass. Optional type parameter R types transform()."""
 
     statement: ClassVar[str]
     scope: ClassVar[tuple[str, ...]] = ()
@@ -28,18 +28,18 @@ class QuerySpec:
         """Translate dataclass fields into SQL parameters."""
         return values
 
-    def transform(self, result, db):
+    def transform(self, result: Any, db: Any) -> R:
         """Shape a materialized result or compose it with additional reads."""
         return result
 
-    def _scope_values(self):
+    def _scope_values(self) -> dict[str, object]:
         scope = {key: getattr(self, key, UNSET) for key in self.scope}
         for key, value in scope.items():
             if value is None or value is UNSET:
                 raise BindError(f"{self.statement}: missing scope {key!r}")
         return scope
 
-    def read(self, db, name: str, /, **params):
+    def read(self, db: Any, name: str, /, **params: object) -> Any:
         """Run a related read with the same required scope."""
         scope = self._scope_values()
         if scope.keys() & params.keys():
@@ -47,7 +47,9 @@ class QuerySpec:
         return db.run(name, **scope, **params)
 
 
-def resolve(name: str | QuerySpec, params: dict) -> tuple[str, dict]:
+def resolve(
+    name: str | QuerySpec[Any], params: dict[str, object]
+) -> tuple[str, dict[str, object]]:
     if not isinstance(name, QuerySpec):
         return name, params
     if not is_dataclass(name):

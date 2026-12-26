@@ -4,11 +4,11 @@ Keep SQL in YAML and call it by name from Python. Folio binds parameters,
 expands shared predicates and runs reads and writes on your existing SQLite,
 PostgreSQL or MySQL connection. You can also compile queries offline.
 
-[Quickstart](#quickstart) · [Validation](#validate-a-catalog) · [Drivers](#choose-a-driver) · [Predicates](#shared-predicates) · [Listings](#filter-sort-and-page-a-listing) · [Specs and streaming](#typed-specs-and-streaming) · [Writes](#writes-and-transactions) · [Examples](#run-from-a-checkout)
+[Quickstart](#quickstart) · [CLI & Typing](#validate-inspect-compile-and-stub-a-catalog) · [Drivers](#choose-a-driver) · [Predicates](#shared-predicates) · [Listings](#filter-sort-and-page-a-listing) · [Specs, DTOs and streaming](#typed-specs-dtos-and-streaming) · [Writes](#writes-and-transactions) · [Examples](#run-from-a-checkout) · [AGENTS.md](AGENTS.md)
 
 ## Install
 
-Use Python 3.11 or newer. The base install includes PyYAML and works with
+Use Python 3.12 or newer. The base install includes PyYAML and works with
 Python's built-in SQLite driver. From an application next to a Folio checkout,
 choose one command.
 
@@ -39,7 +39,7 @@ Bash and `rsync` available.
 Pass the **package directory** named `folio` beside your `app.py`, or use
 `../myproject/src/folio` if the application imports from `src/`. The parent
 directory must already exist. The [script](scripts/vendor.sh) copies only
-`src/folio/`. Your runtime still needs Python 3.11+, PyYAML 6.0.1 or newer,
+`src/folio/`. Your runtime still needs Python 3.12+, PyYAML 6.0.1 or newer,
 and any [database driver](#choose-a-driver) you use. SQLite is built into Python.
 
 Commit the copied directory in your application, including `FOLIO_REVISION`.
@@ -114,36 +114,58 @@ Folio closes its cursors and leaves the connection's row factory unchanged.
 
 Use unique column names or aliases. Duplicate names and invalid result shapes
 raise `ResultError`. Driver failures raise `ExecutionError` with the statement
-name and error code.
+name (`exc.statement`) and error code (`exc.code`), without leaking raw driver
+messages or bound data.
 
-## Validate a catalog
+## Validate, inspect, compile and stub a catalog
 
-Run `uv run folio validate` from your application root. The default directory
-is `queries/` and the default dialect is SQLite. Both `folio` and
-`python -m folio` work after installation.
+Run Folio's offline CLI commands from your application root. The default
+directory is `queries/` and the default dialect is SQLite. Both `folio` and
+`python -m folio` work after installation, with no database connection needed.
 
 ```sh
+# Validate every file and report all errors (add --json for machine-readable output)
 uv run folio validate queries/
 uv run folio validate queries/ --dialect postgres --list
-uv run folio validate queries/ --dialect mysql
+uv run folio validate queries/ --dialect mysql --json
+
+# Inspect statements, descriptions, params, filters, sorting and paging
+uv run folio inspect -d queries/
+uv run folio inspect store.orders.search -d queries/ --json
+
+# Compile one statement offline with sample params and controls
+uv run folio compile store.orders.search -d queries/ --dialect postgres \
+  -p tenant_id=7 -p minimum=1000 --sort "total DESC" --page 1:25 --with-total
+
+# Generate PEP 484 TypedDatabase / TypedCatalog protocols for type checkers
+uv run folio stub -d queries/ --dialect postgres -o app/query_types.py
 ```
 
-The command checks all files, including unused predicates. It checks the YAML
-structure, names, placeholders, filter and count parameters, ordering, write
-guards and known driver restrictions. It needs no database or optional driver.
-Run the statements against your database to check SQL syntax, schema and
-permissions.
+`validate` checks all files, including unused predicates: YAML structure,
+names, placeholders, filter and count parameters, ordering, write guards and
+known driver restrictions. Run the statements against your database to check
+SQL syntax, schema and permissions.
 
 | Exit | Meaning |
 | --- | --- |
-| `0` | Valid catalog. `--list` prints sorted dotted names in place of a summary. |
-| `1` | Missing, empty or invalid catalog. The first error goes to stderr. |
+| `0` | Command succeeded. `validate --list` prints sorted dotted names. |
+| `1` | Missing, empty or invalid catalog, or bind/dialect failure. Errors go to stderr (or JSON stdout with `--json`). |
 | `2` | Invalid command arguments. |
 
 For example, a delete without an outer `WHERE` produces a diagnostic like this.
 
 ```text
 folio: /app/queries/orders.yml: orders.remove: delete requires an outer WHERE or allow_all: true
+```
+
+To use generated stubs with `ty` (or any PEP 484 type checker), cast
+your `Database` instance to the generated `TypedDatabase` protocol:
+
+```python
+from typing import cast
+from app.query_types import TypedDatabase
+
+typed_db = cast(TypedDatabase, Database(connection, catalog))
 ```
 
 ## Choose a driver
@@ -229,6 +251,12 @@ The alias must be a single identifier written in the catalog. Each predicate
 must reference `{alias}` and cannot include another predicate. Supply the tenant
 from your application's authorized context.
 
+For medium and large catalogs, you can also add directory-scoped
+`_predicates.yml` files (for example `queries/billing/_predicates.yml`). A
+query inherits predicates from the root down through its ancestor directories;
+sibling directories stay isolated, and a child directory cannot shadow an
+ancestor predicate name.
+
 For a complete example, see [latest orders](examples/queries/store/orders.yml).
 It reuses the same predicate in a CTE and an outer query, then uses a window
 function to pick the latest visible order per customer.
@@ -288,13 +316,17 @@ Put each slot on its own line. Each is optional.
   `""` or `None`. For example, `start` requires `end`. Keep each block's
   parameter names distinct from other blocks and fixed SQL.
 - **Ordering** uses keys from `sort`. Choose `Sort.asc("date")`,
-  `Sort.desc("total")` or `Sort.by(total="DESC", id="ASC")`. Unrequested
-  default keys follow the selected keys. End the defaults with a unique
-  tie-breaker. For fixed ordering, write `ORDER BY` directly and omit
-  `{{order}}`, `sort` and `default_sort`.
+  `Sort.desc("total")`, `Sort.desc("date", nulls="last")` or
+  `Sort.by(total="DESC NULLS LAST", id="ASC")`. Unrequested default keys follow
+  the selected keys. End the defaults with a unique tie-breaker. `NULLS FIRST`
+  and `NULLS LAST` work on SQLite and PostgreSQL and are rejected on MySQL. For
+  fixed ordering, write `ORDER BY` directly and omit `{{order}}`, `sort` and
+  `default_sort`.
 - **Pagination** requires ordering and a `Page`. Put `{{page}}` last.
-  Page numbers start at 1 unless you set `base=0`. Sizes range from 1 to 100.
-  Folio binds both the limit and offset as integers.
+  Page numbers start at 1 unless you set `base=0`. Sizes range from 1 to 100 by
+  default; raise the cap for a specific listing with `max_page_size:` in YAML
+  and pass a matching `Page(..., max_size=...)`. Folio binds both the limit and
+  offset as integers.
 
 A page normally runs one query and leaves `total` as `None`. Setting
 `with_total=True` runs the explicit `count` once, even for an empty page.
@@ -307,17 +339,25 @@ For SQL only, `catalog.compile()` accepts the same controls and returns the
 optional count query in `query.count`. Use `catalog.compile_count()` or
 `db.count()` with just the filter and fixed parameters.
 
-## Typed specs and streaming
+## Typed specs, DTOs and streaming
 
-Use a dataclass when a query needs application validation or derived inputs.
-This example uses the `store.orders.search` listing above.
+Use a dataclass when a query needs application validation, derived inputs, or
+typed DTO mapping. `QuerySpec[R]` and `Result[T]` are generic so static type
+checkers infer the return type of `db.run(spec)` and `db.execute(spec)` without
+forcing table models. This example uses the `store.orders.search` listing above.
 
 ```python
 from dataclasses import dataclass
-from folio import UNSET, Page, QuerySpec, Unset
+from folio import UNSET, Page, QuerySpec, Result, Row, Unset
 
 @dataclass(frozen=True)
-class SearchOrders(QuerySpec):
+class OrderDTO:
+    id: int
+    customer_id: int
+    total_cents: int
+
+@dataclass(frozen=True)
+class SearchOrders(QuerySpec[Result[OrderDTO]]):
     statement = "store.orders.search"
     scope = ("tenant_id",)
 
@@ -328,14 +368,20 @@ class SearchOrders(QuerySpec):
         if self.minimum is not UNSET and self.minimum < 0:
             raise ValueError("minimum must be nonnegative")
 
+    def transform(self, result: Result[Row], db) -> Result[OrderDTO]:
+        return Result([OrderDTO(**row) for row in result.rows], result.total)
+
 criteria = SearchOrders(tenant_id=7, minimum=1000)
-page = db.run(criteria, page=Page(1, 25))
+page = db.run(criteria, page=Page(1, 25))  # Result[OrderDTO]
 total = db.count(criteria)
 
 with db.cursor(criteria, page=Page(1, 25)) as rows:
     for order in rows:
         print(order["id"])
 ```
+
+See [examples/dtos.py](examples/dtos.py) for both stdlib `@dataclass` and
+optional Pydantic `BaseModel` DTO examples.
 
 Annotations support static type checking. Put runtime rules in `validate()`.
 `UNSET` omits an input, while an explicit `None` binds SQL NULL. Pass
@@ -442,26 +488,43 @@ presence of the clause. Your application must still provide the correct scope.
 Listing controls are for reads only.
 
 Use `Database(connection, catalog, read_only=True)` to disable both write
-methods on that instance. For compile-only use, `catalog.compile()` returns
-the SQL, parameters and declared operation without executing the statement.
+methods on that instance. Pass an optional `on_query` callback to
+`Database(connection, catalog, on_query=handler)` to observe completed or failed
+queries via `QueryEvent` (`statement`, `operation`, `dialect`, `duration_ms`,
+`rowcount`, `batch_size`, `streaming`, parameterized `sql`, and `error` code —
+never bound values or raw driver text). Exceptions raised by `on_query` are
+isolated so telemetry failures cannot roll back writes or mask database errors. For compile-only use, `catalog.compile()`
+returns the SQL, parameters and declared operation without executing the
+statement.
 
 ## Catalog rules
 
 - Put trusted SQL in UTF-8 `.yml` files. Use lowercase snake case for file and
   directory names, entries, aliases and parameters. Start each name with a letter.
-- Start `sql` with `SELECT` or the declared write verb. Put an optional `WITH` clause in
-  a separate `with` block. Omit the final semicolon.
+- Add an optional `description:` field to statements (and predicates) so
+  humans and agents can read query intent via `folio inspect`.
+- Start `sql` with `SELECT` or the declared write verb (`insert`, `update`,
+  `delete`, or PostgreSQL `merge`). Top-level row locking (`SELECT ... FOR
+  UPDATE` / `FOR SHARE` on PostgreSQL and MySQL; `FOR NO KEY UPDATE` / `FOR KEY
+  SHARE` on PostgreSQL) is checked against the target dialect and rejected on
+  SQLite. Put an optional `WITH` clause in a separate `with` block. Omit the
+  final semicolon.
 - Use `:name` for scalar values. Repeated names reuse the same input in SQL
   order. `None` binds SQL NULL. Missing and extra arguments raise `BindError`.
 - Use `:ids[]` for a nonempty list or tuple of scalars. Each item gets its own
   placeholder. Write the parentheses yourself, as in `IN (:ids[])`.
+- Use `Array([...])` (imported from `folio`) to bind native PostgreSQL arrays
+  (such as `WHERE id = ANY(:ids)` or `TEXT[]` inserts). Empty arrays are
+  allowed; non-PostgreSQL dialects reject `Array` before execution.
 - Placeholders inside SQLite quoted strings, quoted identifiers, `--` comments
-  and `/* ... */` comments are left alone.
+  and `/* ... */` comments are left alone. PostgreSQL operators including `::`,
+  `?`, `@>`, `<@`, `@@` (full-text search) and `@?` (JSONPath) are supported.
 - Files load on first use. A `Catalog` caches compiled definitions for its
   lifetime. Create a new instance after editing a file.
-- Call `catalog.validate()` to load every definition and return sorted names.
-  Invalid definitions and unknown statements raise `CatalogError`. All Folio
-  errors inherit from `FolioError`.
+- Call `catalog.validate()` to load every definition and return sorted names,
+  or `catalog.check()` to collect all errors at once. Invalid definitions and
+  unknown statements raise `CatalogError`. All Folio errors inherit from
+  `FolioError`.
 
 Validation checks the catalog format and placeholder syntax. Only the database
 can check the full SQL against your schema. Keep SQL and statement selection
@@ -479,11 +542,17 @@ uses SQLite 3.37+.
 | [`uv run examples/latest.py`](examples/latest.py) | A window function skips a deleted order. A typed spec pages, counts and streams the matching orders. |
 | [`uv run examples/report.py`](examples/report.py) | `prepare_binds` converts a date range into two parameters. `transform` gets customer names in one scoped read per nonempty page. |
 | [`uv run examples/writes.py`](examples/writes.py) | An invalid item quantity rolls back a price change. The order still costs 3,200 cents. |
+| [`uv run examples/dtos.py`](examples/dtos.py) | Optional `@dataclass` (and Pydantic) DTO mapping through generic `QuerySpec[R].transform()`. |
 
 ```sh
 uv run folio validate examples/queries --list
 uv run python -m unittest discover -s tests
+uv run ty check
+uv run ruff check src tests examples
 ```
+
+The test suite also runs `ty check` (including generated stubs) and `ruff`
+checks automatically when the `dev` dependency group is installed.
 
 The sample writes include SQLite `RETURNING`. Validating that catalog with
 `--dialect mysql` demonstrates the unsupported operation diagnostic.

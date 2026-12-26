@@ -176,3 +176,25 @@ test:
                 self.assertIn("LIMIT %s OFFSET %s", query.sql)
         with self.assertRaises(CatalogError):
             Catalog(self.root, dialect="unknown")
+
+    def test_generic_query_spec_dto_mapping(self):
+        @dataclass(frozen=True)
+        class ItemDTO:
+            id: int
+
+        @dataclass(frozen=True)
+        class SearchDTOs(QuerySpec[list[ItemDTO]]):
+            statement = "items.search"
+            scope = ("owner",)
+            owner: int
+            minimum: int = 0
+
+            def prepare_binds(self, values):
+                values["cents"] = values.pop("minimum") * 100
+                return values
+
+            def transform(self, result, db) -> list[ItemDTO]:
+                return [ItemDTO(**row) for row in result.rows]
+
+        items = self.db.run(SearchDTOs(owner=7, minimum=2), page=Page(1, 5))
+        self.assertEqual(items, [ItemDTO(id=2)])

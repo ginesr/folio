@@ -13,6 +13,17 @@ class BindError(FolioError):
 class ExecutionError(FolioError):
     """The database could not execute or fetch a statement."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        statement: str | None = None,
+        code: str | int | None = None,
+    ):
+        super().__init__(message)
+        self.statement = statement
+        self.code = code
+
 
 class ResultError(FolioError):
     """The database result does not match the declared shape."""

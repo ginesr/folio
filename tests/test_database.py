@@ -12,6 +12,7 @@ from folio import (
     Database,
     ExecutionError,
     Page,
+    QueryEvent,
     Result,
     ResultError,
     Sort,
@@ -254,10 +255,179 @@ class DatabaseTest(unittest.TestCase):
         with self.assertRaisesRegex(ExecutionError, "items.bad") as caught:
             db.run("items.bad", term="secret")
         self.assertNotIn("secret", str(caught.exception))
+        self.assertEqual(caught.exception.statement, "items.bad")
+        self.assertTrue(caught.exception.code)
         self.assertTrue(self.conn.in_transaction)
         self.conn.rollback()
         self.assertEqual(db.count("items.search", **self.params), 4)
         self.assertIs(self.conn.row_factory, sqlite3.Row)
+
+    def test_nulls_order_and_configurable_max_page_size(self):
+        with self.assertRaises(BindError):
+            self.db.run("items.search", **self.params, page=Page(1, 150, max_size=200))
+        mysql = self.db.catalog.for_dialect("mysql")
+        with self.assertRaises(BindError):
+            mysql.compile(
+                "items.search",
+                **self.params,
+                sort=Sort.desc("price", nulls="last"),
+                page=Page(1, 10),
+            )
+        db = self.database(
+            listed={
+                "sql": "SELECT id, tag FROM items WHERE owner = :owner\n{{order}}\n{{page}}",
+                "sort": {"tag": "tag", "id": "id"},
+                "default_sort": ["tag ASC NULLS LAST", "id ASC"],
+                "max_page_size": 250,
+            }
+        )
+        default = db.run("items.listed", owner=7, page=Page(1, 10))
+        self.assertEqual([row["id"] for row in default.rows], [2, 3, 4, 1])
+        nulls_first = db.run(
+            "items.listed",
+            owner=7,
+            sort=Sort.asc("tag", nulls="first"),
+            page=Page(1, 200, max_size=250),
+        )
+        self.assertEqual([row["id"] for row in nulls_first.rows], [1, 2, 3, 4])
+        with self.assertRaises(BindError):
+            db.run("items.listed", owner=7, page=Page(1, 251, max_size=300))
+        with self.assertRaises(BindError):
+            Sort.desc("tag", nulls="middle")
+        with self.assertRaises(CatalogError):
+            Catalog(self.root, dialect="mysql").validate()
+        with self.assertRaises(BindError):
+            Catalog(self.root, dialect="mysql").compile(
+                "items.listed", owner=7, page=Page(1, 10)
+            )
+        for bad in (
+            {"max_page_size": 0},
+            {"max_page_size": True},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(CatalogError):
+                self.database(search=self.listing | bad).catalog.validate()
+        with self.assertRaises(CatalogError):
+            self.database(
+                unpaged={"sql": "SELECT 1", "max_page_size": 50}
+            ).catalog.validate()
+
+    def test_on_query_observer_records_reads_writes_batches_streams_and_errors(self):
+        with self.assertRaises(TypeError):
+            Database(self.conn, Catalog(self.root), on_query="not-callable")
+
+        events: list[QueryEvent] = []
+        (self.root / "items.yml").write_text(
+            yaml.safe_dump(
+                {
+                    "search": self.listing,
+                    "find": {
+                        "result": "row",
+                        "sql": "SELECT id, name FROM items WHERE id = :id",
+                    },
+                    "add": {
+                        "operation": "insert",
+                        "sql": "INSERT INTO items(owner, name, price) VALUES (:owner, :name, :price)",
+                    },
+                    "bad": {"sql": "SELECT :secret FROM missing_table"},
+                }
+            )
+        )
+        db = Database(self.conn, Catalog(self.root), on_query=events.append)
+
+        db.run("items.search", **self.params, page=Page(1, 2, with_total=True))
+        self.assertEqual(
+            [e.statement for e in events], ["items.search", "items.search.count"]
+        )
+        self.assertEqual(events[0].rowcount, 2)
+        self.assertEqual(events[1].rowcount, 1)
+        self.assertEqual(events[0].dialect, "sqlite")
+        self.assertGreaterEqual(events[0].duration_ms, 0.0)
+        self.assertIsNone(events[0].error)
+        self.assertIn("LIMIT ? OFFSET ?", events[0].sql)
+
+        events.clear()
+        db.run("items.find", id=999)
+        self.assertEqual(events[-1].rowcount, 0)
+
+        events.clear()
+        db.execute("items.add", owner=7, name="fig", price=30)
+        self.assertEqual(events[-1].operation, "insert")
+        self.assertEqual(events[-1].rowcount, 1)
+        self.assertIsNone(events[-1].batch_size)
+
+        events.clear()
+        db.execute_many("items.add", [])
+        self.assertEqual(events, [])
+        db.execute_many(
+            "items.add",
+            [
+                {"owner": 7, "name": "grape", "price": 15},
+                {"owner": 7, "name": "honeydew", "price": 25},
+            ],
+        )
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].batch_size, 2)
+        self.assertEqual(events[0].rowcount, 2)
+        self.assertIsNotNone(events[0].sql)
+
+        events.clear()
+        with db.cursor("items.search", **self.params, page=Page(1, 5)) as rows:
+            next(rows)
+        self.assertEqual(len(events), 1)
+        self.assertTrue(events[0].streaming)
+        self.assertEqual(events[0].rowcount, 1)
+        self.assertIsNone(events[0].error)
+
+        events.clear()
+        with self.assertRaises(ExecutionError):
+            db.run("items.bad", secret="top-secret-value")
+        self.assertEqual(len(events), 1)
+        self.assertIsNone(events[0].rowcount)
+        self.assertTrue(events[0].error)
+        self.assertNotIn("top-secret-value", repr(events[0]))
+
+    def test_on_query_exceptions_are_isolated_from_reads_writes_and_errors(self):
+        (self.root / "items.yml").write_text(
+            yaml.safe_dump(
+                {
+                    "find": {
+                        "result": "row",
+                        "sql": "SELECT id, name FROM items WHERE id = :id",
+                    },
+                    "all_items": {"sql": "SELECT id FROM items ORDER BY id"},
+                    "add": {
+                        "operation": "insert",
+                        "sql": "INSERT INTO items(owner, name, price) VALUES (:owner, :name, :price)",
+                    },
+                    "bad": {"sql": "SELECT :secret FROM missing_table"},
+                }
+            )
+        )
+
+        def broken_observer(event: QueryEvent) -> None:
+            raise RuntimeError("metrics backend unavailable")
+
+        db = Database(self.conn, Catalog(self.root), on_query=broken_observer)
+        self.assertEqual(db.run("items.find", id=1), {"id": 1, "name": "apple"})
+
+        inserted = db.execute("items.add", owner=7, name="kiwi", price=40)
+        self.assertEqual(inserted.rowcount, 1)
+        batched = db.execute_many(
+            "items.add",
+            [
+                {"owner": 7, "name": "lemon", "price": 50},
+                {"owner": 7, "name": "mango", "price": 60},
+            ],
+        )
+        self.assertEqual(batched.rowcount, 2)
+        with db.cursor("items.all_items") as rows:
+            self.assertEqual(len(list(rows)), 8)
+
+        # Observer errors must never mask real database errors.
+        with self.assertRaises(ExecutionError) as caught:
+            db.run("items.bad", secret="hidden")
+        self.assertEqual(caught.exception.statement, "items.bad")
+        self.assertNotIn("hidden", str(caught.exception))
 
     def test_reject_invalid_catalog_before_execution(self):
         for override in (

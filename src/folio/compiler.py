@@ -1,6 +1,7 @@
 """Tokenize trusted SQL once, then bind each call without interpolating data."""
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -19,7 +20,7 @@ def _lexer(dialect: str):
         quoted = r"""'(?:\\.|''|[^'\\])*' | "(?:\\.|""|[^"\\])*" | `(?:``|[^`])*` """
     elif dialect == "postgres":
         quoted += r""" | [Ee]'(?:\\.|''|[^'\\])*' | (?P<tag>\$(?:[a-zA-Z_]\w*)?\$).*?(?P=tag) """
-        extra = r""" (?P<operator> :: | \? | \[ | \] | @> | <@ ) | """
+        extra = r""" (?P<operator> :: | \? | \[ | \] | @> | <@ | @@ | @\? ) | """
     else:
         quoted += r""" | `(?:``|[^`])*` | \[[^\]]*\] """
     return re.compile(
@@ -57,6 +58,20 @@ _CLAUSES = {
 
 
 @dataclass(frozen=True)
+class Array:
+    """Explicit PostgreSQL array parameter, e.g. WHERE id = ANY(:ids)."""
+
+    values: tuple[object, ...] = field(repr=False)
+
+    def __init__(self, values: Sequence[object]) -> None:
+        if not isinstance(values, (list, tuple)):
+            raise BindError("Array requires a list or tuple of scalars")
+        if any(isinstance(item, (list, tuple, set, dict, Array)) for item in values):
+            raise BindError("Array requires scalar values")
+        object.__setattr__(self, "values", tuple(values))
+
+
+@dataclass(frozen=True)
 class Query:
     sql: str
     params: tuple[object, ...] = field(repr=False)
@@ -76,7 +91,9 @@ class Bind:
     key: str
     many: bool
 
-    def render(self, name: str, values: dict[str, object], marker: str):
+    def render(
+        self, name: str, values: dict[str, object], marker: str, dialect: str = "sqlite"
+    ):
         if self.key not in values:
             raise BindError(f"{name}: missing parameter {self.key!r}")
         value = values[self.key]
@@ -86,15 +103,21 @@ class Bind:
                     f"{name}: {self.key!r} requires a nonempty list or tuple"
                 )
             items = value
+        elif isinstance(value, Array):
+            if dialect != "postgres":
+                raise BindError(
+                    f"{name}: {self.key!r} Array parameters require the postgres dialect"
+                )
+            return marker, (list(value.values),)
         else:
             items = (value,)
-        if any(isinstance(item, (list, tuple, set, dict)) for item in items):
+        if any(isinstance(item, (list, tuple, set, dict, Array)) for item in items):
             raise BindError(f"{name}: {self.key!r} requires scalar values")
         return ", ".join([marker] * len(items)), items
 
 
 # None marks a visible {alias} token, never text inside a comment or literal.
-Predicate = tuple[str | Bind | None, ...]
+type Predicate = tuple[str | Bind | None, ...]
 
 
 def _validate_slot(name, kind, slot, depth, outer, slots):
@@ -127,10 +150,11 @@ def _parse(
         raise CatalogError(f"{name}: expected nonempty SQL for {kind}")
 
     expected = {"count": "SELECT", "filter": "AND"}.get(kind, kind)
-    writing = kind in ("INSERT", "UPDATE", "DELETE")
+    writing = kind in ("INSERT", "UPDATE", "DELETE", "MERGE")
     slots = set()
     first = True
     depth = 0
+    recent: list[str] = []
     for token in _TOKENS[dialect].finditer(sql.strip()):
         text = token[0]
         if kind == "sort" and token.lastgroup == "comment":
@@ -148,8 +172,25 @@ def _parse(
             depth -= 1
             if depth < 0:
                 raise CatalogError(f"{name}: unexpected closing parenthesis")
-        if not writing and keyword in {"INSERT", "UPDATE", "DELETE", "INTO"}:
-            raise CatalogError(f"{name}: expected a read")
+        if not writing and keyword in {"INSERT", "UPDATE", "DELETE", "INTO", "MERGE"}:
+            # Allow SELECT ... FOR [NO KEY] UPDATE row locking at top level.
+            if kind == "SELECT" and depth == 0 and keyword == "UPDATE":
+                if recent[-1:] == ["FOR"]:
+                    outer.add("FOR_UPDATE")
+                elif recent[-3:] == ["FOR", "NO", "KEY"]:
+                    outer.add("FOR_NO_KEY_UPDATE")
+                else:
+                    raise CatalogError(f"{name}: expected a read")
+            else:
+                raise CatalogError(f"{name}: expected a read")
+        elif kind == "SELECT" and depth == 0 and keyword == "SHARE":
+            if recent[-1:] == ["FOR"]:
+                outer.add("FOR_SHARE")
+            elif recent[-2:] == ["FOR", "KEY"]:
+                outer.add("FOR_KEY_SHARE")
+        recent.append(keyword)
+        if len(recent) > 3:
+            del recent[0]
         if token.lastgroup == "slot":
             slot = Slot(text.strip())
             _validate_slot(name, kind, slot, depth, outer, slots)
@@ -242,6 +283,7 @@ class Fragment:
     binds: dict[str, bool]
     outer: frozenset[str]
     marker: str
+    dialect: str = "sqlite"
 
     def render(self, name, values, *, filters=(), order="", page=None):
         sql, params = [], []
@@ -260,7 +302,7 @@ class Fragment:
                 sql.append(f"LIMIT {self.marker} OFFSET {self.marker}")
                 params.extend((page.size, page.offset))
             else:
-                text, args = part.render(name, values, self.marker)
+                text, args = part.render(name, values, self.marker, self.dialect)
                 sql.append(text)
                 params.extend(args)
         return "".join(sql), tuple(params)
@@ -285,5 +327,9 @@ def fragment(name, sql, kind, predicates, dialect, *, prefix=None) -> Fragment:
         text.clear()
     parts.append("".join(text))
     return Fragment(
-        tuple(parts), binds, frozenset(outer), "?" if dialect == "sqlite" else "%s"
+        tuple(parts),
+        binds,
+        frozenset(outer),
+        "?" if dialect == "sqlite" else "%s",
+        dialect,
     )

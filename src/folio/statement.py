@@ -4,7 +4,55 @@ from dataclasses import dataclass, field
 
 from .compiler import Fragment, Predicate, Query, Slot, fragment, insert_target
 from .errors import BindError, CatalogError
-from .pagination import Page, Sort
+from .pagination import Page, Sort, parse_sort_term
+
+
+@dataclass(frozen=True)
+class Filter:
+    name: str
+    fragment: Fragment
+
+
+@dataclass(frozen=True)
+class StatementInfo:
+    """Machine-readable summary of a single catalog statement."""
+
+    name: str
+    path: str
+    operation: str
+    result: str | None
+    description: str | None = None
+    params: dict[str, str] = field(default_factory=dict)
+    filters: dict[str, dict[str, str]] = field(default_factory=dict)
+    sort: tuple[str, ...] = ()
+    default_sort: tuple[str, ...] = ()
+    paged: bool = False
+    max_page_size: int | None = None
+    has_count: bool = False
+    allow_all: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        data: dict[str, object] = {
+            "name": self.name,
+            "path": self.path,
+            "operation": self.operation,
+            "result": self.result,
+            "description": self.description,
+            "params": dict(self.params),
+            "filters": {key: dict(binds) for key, binds in self.filters.items()},
+            "sort": list(self.sort),
+            "default_sort": list(self.default_sort),
+            "paged": self.paged,
+            "max_page_size": self.max_page_size,
+            "has_count": self.has_count,
+        }
+        if self.operation in ("update", "delete"):
+            data["allow_all"] = self.allow_all
+        return data
+
+
+def _bind_kinds(binds: dict[str, bool]) -> dict[str, str]:
+    return {key: ("list" if many else "scalar") for key, many in sorted(binds.items())}
 
 
 @dataclass(frozen=True)
@@ -12,18 +60,70 @@ class Statement:
     name: str
     sql: Fragment
     result: str | None
-    filters: tuple[Fragment, ...] = ()
+    filters: tuple[Filter, ...] = ()
     sort: dict[str, str] = field(default_factory=dict)
     defaults: Sort | None = None
     count: Fragment | None = None
     operation: str = "select"
     target: tuple[str | None, str] | None = None
+    description: str | None = None
+    source: str = ""
+    dialect: str = "sqlite"
+    max_page_size: int = 100
+    allow_all: bool = False
 
     def check_dialect(self, dialect: str) -> None:
         if dialect == "mysql" and self.operation != "select" and self.result:
             raise BindError(f"{self.name}: MySQL does not support RETURNING")
+        if self.operation == "merge" and dialect != "postgres":
+            raise BindError(f"{self.name}: {dialect} does not support MERGE")
+        if dialect == "mysql" and self.defaults and self.defaults.uses_nulls_order:
+            raise BindError(
+                f"{self.name}: MySQL does not support NULLS FIRST or NULLS LAST"
+            )
+        locking = self.sql.outer & {
+            "FOR_UPDATE",
+            "FOR_NO_KEY_UPDATE",
+            "FOR_SHARE",
+            "FOR_KEY_SHARE",
+        }
+        if dialect == "sqlite" and locking:
+            raise BindError(f"{self.name}: sqlite does not support row locking")
+        if dialect == "mysql" and self.sql.outer & {
+            "FOR_NO_KEY_UPDATE",
+            "FOR_KEY_SHARE",
+        }:
+            raise BindError(
+                f"{self.name}: MySQL does not support FOR NO KEY UPDATE or FOR KEY SHARE"
+            )
 
-    def bind(self, params: dict[str, object], *, count_only=False) -> Query:
+    def describe(self) -> StatementInfo:
+        paged = Slot.PAGE in self.sql.parts
+        return StatementInfo(
+            name=self.name,
+            path=self.source,
+            operation=self.operation,
+            result=self.result,
+            description=self.description,
+            params=_bind_kinds(self.sql.binds),
+            filters={
+                item.name: _bind_kinds(item.fragment.binds) for item in self.filters
+            },
+            sort=tuple(sorted(self.sort)),
+            default_sort=(
+                tuple(f"{key} {direction}" for key, direction in self.defaults.terms)
+                if self.defaults
+                else ()
+            ),
+            paged=paged,
+            max_page_size=self.max_page_size if paged else None,
+            has_count=self.count is not None,
+            allow_all=self.allow_all,
+        )
+
+    def bind(self, params: dict[str, object], *, count_only: bool = False) -> Query:
+        self.check_dialect(self.dialect)
+        params = dict(params)
         # Plain :page and :sort binds remain valid on queries without controls.
         page = params.get("page")
         sort = params.get("sort")
@@ -42,11 +142,21 @@ class Statement:
             raise BindError(f"{self.name}: expected a Page")
         elif page and Slot.PAGE not in self.sql.parts:
             raise BindError(f"{self.name}: paging is not supported")
+        elif page and page.size > self.max_page_size:
+            raise BindError(
+                f"{self.name}: page size must be at most {self.max_page_size}"
+            )
         if sort and not self.defaults:
             raise BindError(f"{self.name}: sorting is not supported")
+        if sort and self.dialect == "mysql" and sort.uses_nulls_order:
+            raise BindError(
+                f"{self.name}: MySQL does not support NULLS FIRST or NULLS LAST"
+            )
 
         active = [
-            block for block in self.filters if not params.keys().isdisjoint(block.binds)
+            item.fragment
+            for item in self.filters
+            if not params.keys().isdisjoint(item.fragment.binds)
         ]
         unused = params.keys() - self.sql.binds
         for block in active:
@@ -89,10 +199,7 @@ def _sorting(name, entry, ordered, dialect):
     if not isinstance(terms, list) or not all(isinstance(term, str) for term in terms):
         raise CatalogError(f"{name}: expected default_sort list")
     try:
-        pairs = []
-        for term in terms:
-            key, direction = term.split()
-            pairs.append((key, direction))
+        pairs = [parse_sort_term(term) for term in terms]
         defaults = Sort(tuple(pairs))
         defaults.order_by(expressions)
     except (ValueError, BindError) as exc:
@@ -100,23 +207,38 @@ def _sorting(name, entry, ordered, dialect):
     return expressions, defaults
 
 
+def _description(name: str, entry: dict) -> str | None:
+    if "description" not in entry:
+        return None
+    text = entry["description"]
+    if not isinstance(text, str) or not text.strip():
+        raise CatalogError(f"{name}: description must be a nonempty string")
+    return text.strip()
+
+
 def statement(
-    name: str, entry: dict, predicates: dict[str, Predicate], dialect: str
+    name: str,
+    entry: dict,
+    predicates: dict[str, Predicate],
+    dialect: str,
+    *,
+    source: str = "",
 ) -> Statement:
     if not isinstance(entry, dict) or "sql" not in entry:
         raise CatalogError(f"{name}: expected a mapping with sql")
     operation = entry.get("operation", "select")
-    if operation not in ("select", "insert", "update", "delete"):
+    if operation not in ("select", "insert", "update", "delete", "merge"):
         raise CatalogError(f"{name}: invalid operation")
-    allowed = {"operation", "sql", "with", "result"}
+    allowed = {"operation", "sql", "with", "result", "description"}
     if operation == "select":
-        allowed.update(("count", "filters", "sort", "default_sort"))
+        allowed.update(("count", "filters", "sort", "default_sort", "max_page_size"))
     elif operation in ("update", "delete"):
         allowed.add("allow_all")
     unknown = entry.keys() - allowed
     if unknown:
         raise CatalogError(f"{name}: unknown field {min(unknown)!r} for {operation}")
 
+    description = _description(name, entry)
     cte = (
         fragment(name, entry["with"], "WITH", predicates, dialect)
         if "with" in entry
@@ -153,12 +275,28 @@ def statement(
             and "UPDATE" not in sql.outer
         ):
             target = insert_target(entry["sql"])
-        return Statement(name, sql, result, operation=operation, target=target)
+        return Statement(
+            name,
+            sql,
+            result,
+            operation=operation,
+            target=target,
+            description=description,
+            source=source,
+            dialect=dialect,
+            allow_all=allow_all,
+        )
 
     paged = Slot.PAGE in sql.parts
     ordered = Slot.ORDER in sql.parts
     if result != "rows" and (paged or ordered):
         raise CatalogError(f"{name}: invalid result for statement")
+    max_page_size = entry.get("max_page_size", 100)
+    if "max_page_size" in entry:
+        if not paged:
+            raise CatalogError(f"{name}: max_page_size requires pagination")
+        if type(max_page_size) is not int or max_page_size < 1:
+            raise CatalogError(f"{name}: max_page_size must be a positive integer")
     expressions, defaults = _sorting(name, entry, ordered, dialect)
 
     count = None
@@ -171,7 +309,7 @@ def statement(
         if count.binds != sql.binds:
             raise CatalogError(f"{name}: count parameters differ from sql")
 
-    blocks = []
+    blocks: list[Filter] = []
     used = set(sql.binds)
     definitions = entry.get("filters", {})
     if not isinstance(definitions, dict) or ("filters" in entry and not definitions):
@@ -184,7 +322,19 @@ def statement(
         if not block.binds or used.intersection(block.binds):
             raise CatalogError(f"{name}: filter {key!r} needs its own parameters")
         used.update(block.binds)
-        blocks.append(block)
+        blocks.append(Filter(key, block))
     if (paged and "page" in used) or (ordered and "sort" in used):
         raise CatalogError(f"{name}: parameter shadows a listing control")
-    return Statement(name, sql, result, tuple(blocks), expressions, defaults, count)
+    return Statement(
+        name,
+        sql,
+        result,
+        tuple(blocks),
+        expressions,
+        defaults,
+        count,
+        description=description,
+        source=source,
+        dialect=dialect,
+        max_page_size=max_page_size,
+    )

@@ -1,4 +1,5 @@
 latest:
+  description: Latest visible order per requested customer meeting a minimum total.
   with: |
     WITH ranked AS (
       SELECT o.id, o.customer_id, o.total_cents,
@@ -19,6 +20,7 @@ latest:
     ORDER BY r.id
 
 search:
+  description: Filter, sort and page visible orders for one tenant.
   sql: |
     SELECT o.id, o.customer_id, o.total_cents
     FROM orders AS o

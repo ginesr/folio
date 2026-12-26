@@ -7,7 +7,7 @@ name = "folio-sql"
 version = "0.1.0"
 description = "Run YAML SQL catalogs on SQLite, PostgreSQL and MySQL with optional typed specs."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = ["PyYAML>=6.0.1"]
 
 [project.scripts]
@@ -26,3 +26,22 @@ mysql = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/folio"]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.8",
+    "ty>=1.5.0",
+]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.ty.environment]
+python-version = "3.12"
+
+[tool.ty.src]
+include = ["src", "examples"]

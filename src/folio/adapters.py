@@ -13,12 +13,12 @@ def adapter_for(connection):
     # Check the base classes too, e.g. a custom psycopg Connection subclass.
     modules = {cls.__module__.split(".")[0] for cls in type(connection).__mro__}
     if "psycopg" in modules:
-        import psycopg
+        import psycopg  # ty: ignore[import-not-found]
 
         if isinstance(connection, psycopg.Connection):
             return Postgres(connection, psycopg)
     if "pymysql" in modules:
-        import pymysql
+        import pymysql  # ty: ignore[import-not-found]
 
         if isinstance(connection, pymysql.connections.Connection):
             return MySQL(connection, pymysql)
@@ -55,7 +55,11 @@ class Adapter:
             )
             if not code and exc.args and isinstance(exc.args[0], int):
                 code = exc.args[0]
-            raise ExecutionError(f"{name}: {code or type(exc).__name__}") from None
+            raise ExecutionError(
+                f"{name}: {code or type(exc).__name__}",
+                statement=name,
+                code=code,
+            ) from None
 
 
 class SQLite(Adapter):
