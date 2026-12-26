@@ -183,23 +183,88 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as connection:
     customer = db.run("customers.find", id=42)
 ```
 
-For MySQL, pass an existing PyMySQL connection. This example uses environment
-variables and lets Folio manage the outermost write transaction.
+### Plug an existing MySQL connection into Folio
+
+If your application already has PyMySQL installed, you only need the base
+`folio-sql` install (or a vendored `folio/` copy) — no `[mysql]` extra is
+required. Keep one `Catalog` at startup so compiled statements stay cached in
+memory, and wrap each checked-out connection with `Database(conn, CATALOG)`.
+
+Create `queries/users.yml` and validate it offline for MySQL (`uv run folio validate queries/ --dialect mysql`):
+
+```yaml
+find:
+  description: Fetch one active user by id.
+  result: row
+  sql: |
+    SELECT id, email, name
+    FROM users
+    WHERE id = :id AND deleted_at IS NULL
+
+create:
+  description: Insert a user and return auto-increment last_id.
+  operation: insert
+  sql: |
+    INSERT INTO users (email, name)
+    VALUES (:email, :name)
+
+rename:
+  operation: update
+  sql: |
+    UPDATE users
+    SET name = :name
+    WHERE id = :id
+```
+
+Then plug your existing connection factory into Folio:
 
 ```python
 import os
+from pathlib import Path
 import pymysql
 from folio import Catalog, Database
 
-with pymysql.connect(
-    host=os.environ["MYSQL_HOST"],
-    user=os.environ["MYSQL_USER"],
-    password=os.environ["MYSQL_PASSWORD"],
-    database=os.environ["MYSQL_DATABASE"],
-    autocommit=True,
-) as connection:
-    db = Database(connection, Catalog("queries"))
-    customer = db.run("customers.find", id=42)
+# Load once at app startup (lazy per-file, cached in memory).
+CATALOG = Catalog(Path(__file__).parent / "queries", dialect="mysql")
+
+
+# Your existing app's connection factory / pool checkout.
+def get_mysql_connection():
+    return pymysql.connect(
+        host=os.environ["MYSQL_HOST"],
+        user=os.environ["MYSQL_USER"],
+        password=os.environ["MYSQL_PASSWORD"],
+        database=os.environ["MYSQL_DATABASE"],
+        autocommit=True,
+        cursorclass=pymysql.cursors.DictCursor,  # Folio leaves this untouched
+    )
+
+
+def create_and_fetch_user(email: str, name: str) -> dict | None:
+    with get_mysql_connection() as conn:
+        # Plug existing connection into Folio (cheap wrapper, no I/O)
+        db = Database(conn, CATALOG)
+
+        with db.transaction():
+            created = db.execute("users.create", email=email, name=name)
+            user_id = created.last_id  # MySQL auto-increment ID
+            db.execute("users.rename", id=user_id, name=name.strip())
+
+        return db.run("users.find", id=user_id)
+```
+
+With `autocommit=True`, Folio manages `BEGIN` / `COMMIT` / `ROLLBACK` around
+writes and `with db.transaction():`. If your existing connection uses
+`autocommit=False` or already has an open transaction (`conn.begin()`), Folio
+uses `SAVEPOINT`s and leaves the outer commit or rollback to your application.
+
+If your app uses a different `%s`-style MySQL driver (such as
+`mysql-connector-python` or `mysqlclient`), use compile-only mode and pass the
+compiled SQL and params directly to your driver's cursor:
+
+```python
+query = CATALOG.compile("users.find", id=42)
+cursor.execute(query.sql, query.params)
 ```
 
 Folio detects the driver. Use the SQL dialect of your server in YAML.
