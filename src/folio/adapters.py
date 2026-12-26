@@ -22,7 +22,22 @@ def adapter_for(connection):
 
         if isinstance(connection, pymysql.connections.Connection):
             return MySQL(connection, pymysql)
-    raise TypeError("expected a sqlite3, psycopg or PyMySQL connection")
+    if "MySQLdb" in modules:
+        import MySQLdb  # ty: ignore[import-not-found]
+        import MySQLdb.connections  # ty: ignore[import-not-found]
+        import MySQLdb.cursors  # ty: ignore[import-not-found]
+
+        if isinstance(connection, MySQLdb.connections.Connection):
+            return MySQLdbAdapter(connection, MySQLdb)
+    if "mysql" in modules:
+        import mysql.connector  # ty: ignore[import-not-found]
+        import mysql.connector.abstracts  # ty: ignore[import-not-found]
+
+        if isinstance(connection, mysql.connector.abstracts.MySQLConnectionAbstract):
+            return MySQLConnector(connection, mysql.connector)
+    raise TypeError(
+        "expected a sqlite3, psycopg, PyMySQL, MySQLdb or mysql-connector-python connection"
+    )
 
 
 class Adapter:
@@ -50,8 +65,10 @@ class Adapter:
             yield
         except self.driver.Error as exc:
             # Driver text can contain bound data. Keep the diagnostic code only.
-            code = getattr(exc, "sqlite_errorname", None) or getattr(
-                exc, "sqlstate", None
+            code = (
+                getattr(exc, "sqlite_errorname", None)
+                or getattr(exc, "sqlstate", None)
+                or getattr(exc, "errno", None)
             )
             if not code and exc.args and isinstance(exc.args[0], int):
                 code = exc.args[0]
@@ -118,17 +135,33 @@ class Postgres(Adapter):
         return self.connection.transaction()
 
 
-class MySQL(Adapter):
+class _MySQLBase(Adapter):
     dialect = "mysql"
-
-    def cursor(self, stream=False):
-        cursors = self.driver.cursors
-        return self.connection.cursor(cursors.SSCursor if stream else cursors.Cursor)
 
     def insert_id(self, cursor, statement):
         if "UPDATE" not in statement.sql.outer:
             return cursor.lastrowid or None
         return None
+
+    @contextmanager
+    def _savepoint(self):
+        point = "folio_" + uuid4().hex
+        self.control(f"SAVEPOINT {point}")
+        try:
+            yield
+            self.control(f"RELEASE SAVEPOINT {point}")
+        except BaseException:
+            self.control(f"ROLLBACK TO SAVEPOINT {point}")
+            self.control(f"RELEASE SAVEPOINT {point}")
+            raise
+
+
+class MySQL(_MySQLBase):
+    """Adapter for PyMySQL connections."""
+
+    def cursor(self, stream=False):
+        cursors = self.driver.cursors
+        return self.connection.cursor(cursors.SSCursor if stream else cursors.Cursor)
 
     @contextmanager
     def transaction(self):
@@ -137,21 +170,93 @@ class MySQL(Adapter):
         # is off the caller owns the transaction, even after a read.
         in_trans = self.driver.constants.SERVER_STATUS.SERVER_STATUS_IN_TRANS
         nested = not conn.get_autocommit() or conn.server_status & in_trans
-        point = "folio_" + uuid4().hex
         if nested:
-            self.control(f"SAVEPOINT {point}")
-        else:
-            conn.begin()
+            with self._savepoint():
+                yield
+            return
+        conn.begin()
         try:
             yield
-            if nested:
-                self.control(f"RELEASE SAVEPOINT {point}")
-            else:
-                conn.commit()
+            conn.commit()
         except BaseException:
-            if nested:
-                self.control(f"ROLLBACK TO SAVEPOINT {point}")
-                self.control(f"RELEASE SAVEPOINT {point}")
-            else:
-                conn.rollback()
+            conn.rollback()
+            raise
+
+
+class MySQLdbAdapter(_MySQLBase):
+    """Adapter for mysqlclient (MySQLdb) connections."""
+
+    def __init__(self, connection, driver):
+        super().__init__(connection, driver)
+        self._tx_depth = 0
+
+    def cursor(self, stream=False):
+        cursors = self.driver.cursors
+        return self.connection.cursor(cursors.SSCursor if stream else cursors.Cursor)
+
+    @contextmanager
+    def transaction(self):
+        conn = self.connection
+        # mysqlclient does not expose server_status; when autocommit is off the
+        # caller owns the outer transaction, and _tx_depth tracks nested blocks.
+        nested = not conn.get_autocommit() or self._tx_depth > 0
+        if nested:
+            with self._savepoint():
+                yield
+            return
+        conn.begin()
+        self._tx_depth += 1
+        try:
+            yield
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            self._tx_depth -= 1
+
+
+class _DrainingCursor:
+    """Drain unread rows in bounded batches before closing an unbuffered cursor."""
+
+    def __init__(self, cursor, connection):
+        self._cursor = cursor
+        self._connection = connection
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+    def __iter__(self):
+        return iter(self._cursor)
+
+    def close(self):
+        try:
+            if getattr(self._connection, "unread_result", False):
+                while self._cursor.fetchmany(256):
+                    pass
+        finally:
+            self._cursor.close()
+
+
+class MySQLConnector(_MySQLBase):
+    """Adapter for mysql-connector-python connections (pure Python and C ext)."""
+
+    def cursor(self, stream=False):
+        cursor = self.connection.cursor(buffered=not stream, dictionary=False)
+        return _DrainingCursor(cursor, self.connection) if stream else cursor
+
+    @contextmanager
+    def transaction(self):
+        conn = self.connection
+        nested = bool(conn.in_transaction) or not conn.autocommit
+        if nested:
+            with self._savepoint():
+                yield
+            return
+        conn.start_transaction()
+        try:
+            yield
+            conn.commit()
+        except BaseException:
+            conn.rollback()
             raise
