@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Run unit tests (includes ty and ruff checks)
+        run: uv run python -m unittest discover -s tests -v
+
+      - name: Validate sample catalog and run examples
+        run: |
+          uv run folio validate examples/queries --list
+          uv run examples/quickstart.py
+          uv run examples/latest.py
+          uv run examples/report.py
+          uv run examples/writes.py
+          uv run examples/dtos.py
+
+  drivers:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: folio
+          POSTGRES_PASSWORD: folio_test_password
+          POSTGRES_DB: folio_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U folio -d folio_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: folio_root_password
+          MYSQL_USER: folio
+          MYSQL_PASSWORD: folio_test_password
+          MYSQL_DATABASE: folio_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -ufolio -pfolio_test_password"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies with database extras
+        run: uv sync --locked --all-extras
+
+      - name: Run PostgreSQL and MySQL integration tests
+        env:
+          FOLIO_POSTGRES_DSN: postgresql://folio:folio_test_password@127.0.0.1:5432/folio_test
+          FOLIO_MYSQL_URL: mysql://folio:folio_test_password@127.0.0.1:3306/folio_test
+        run: uv run python -m unittest tests.test_drivers -v

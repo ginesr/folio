@@ -4,7 +4,7 @@ Guidance for coding agents working on Folio itself or on applications that use a
 
 ## What Folio Is
 
-Folio keeps raw SQL in a single directory of UTF-8 YAML files and calls statements by dotted name from synchronous Python (`sqlite3`, `psycopg` 3, `PyMySQL`). It exists to avoid both scattered inline SQL and Python ORMs while keeping full access to native SQL features.
+Folio keeps raw SQL in a single directory of UTF-8 YAML files and calls statements by dotted name from synchronous Python (`sqlite3`, `psycopg` 3, `PyMySQL`, `mysqlclient`/`MySQLdb`, `mysql-connector-python`). It exists to avoid both scattered inline SQL and Python ORMs while keeping full access to native SQL features.
 
 ## Non-Negotiable Design Rules
 
@@ -23,7 +23,9 @@ Folio keeps raw SQL in a single directory of UTF-8 YAML files and calls statemen
 - `src/folio/pagination.py` — `Page` (with `max_size`), `Sort` (including `NULLS FIRST`/`NULLS LAST`), `parse_sort_term`.
 - `src/folio/spec.py` — Generic `QuerySpec[R]`, `UNSET`, scope enforcement.
 - `src/folio/database.py` — Synchronous `Database`, `QueryEvent`, `on_query` observer hook, generic `Result[T]`, `Row`, `WriteResult`, streaming `cursor()`, transactions/savepoints.
-- `src/folio/adapters.py` — Sync driver adapters for `sqlite3`, `psycopg` 3, `PyMySQL`.
+- `src/folio/adapters.py` — Sync driver adapters for `sqlite3`, `psycopg` 3, `PyMySQL`, `mysqlclient` (`MySQLdb`), and `mysql-connector-python`.
+- `skills/folio/SKILL.md` — Reusable Agent Skill for consuming applications.
+- `FEATURES.md` — Roadmap and explicit non-goals.
 - `src/folio/stub.py` — PEP 484 `TypedCatalog` / `TypedDatabase` protocol generator.
 - `src/folio/__main__.py` — CLI (`validate`, `inspect`, `compile`, `stub`).
 - `src/folio/errors.py` — `FolioError`, `CatalogError`, `BindError`, `ExecutionError` (`.statement`, `.code`), `ResultError`.

@@ -4,7 +4,7 @@ Keep SQL in YAML and call it by name from Python. Folio binds parameters,
 expands shared predicates and runs reads and writes on your existing SQLite,
 PostgreSQL or MySQL connection. You can also compile queries offline.
 
-[Quickstart](#quickstart) · [CLI & Typing](#validate-inspect-compile-and-stub-a-catalog) · [Drivers](#choose-a-driver) · [Predicates](#shared-predicates) · [Listings](#filter-sort-and-page-a-listing) · [Specs, DTOs and streaming](#typed-specs-dtos-and-streaming) · [Writes](#writes-and-transactions) · [Examples](#run-from-a-checkout) · [AGENTS.md](AGENTS.md)
+[Quickstart](#quickstart) · [CLI & Typing](#validate-inspect-compile-and-stub-a-catalog) · [Drivers](#choose-a-driver) · [Predicates](#shared-predicates) · [Listings](#filter-sort-and-page-a-listing) · [Specs, DTOs and streaming](#typed-specs-dtos-and-streaming) · [Writes](#writes-and-transactions) · [Examples](#run-from-a-checkout) · [Roadmap](FEATURES.md) · [Agent Skill](skills/folio/SKILL.md)
 
 ## Install
 
@@ -185,10 +185,14 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as connection:
 
 ### Plug an existing MySQL connection into Folio
 
-If your application already has PyMySQL installed, you only need the base
-`folio-sql` install (or a vendored `folio/` copy) — no `[mysql]` extra is
-required. Keep one `Catalog` at startup so compiled statements stay cached in
-memory, and wrap each checked-out connection with `Database(conn, CATALOG)`.
+Folio natively supports all three synchronous MySQL drivers: **`PyMySQL`**,
+**`mysqlclient` (`MySQLdb`)**, and **`mysql-connector-python`** (both pure
+Python and C-extension connections).
+
+If your application already has one of those MySQL drivers installed, you only
+need the base `folio-sql` install (or a vendored `folio/` copy) — no `[mysql]`
+extra is required. Keep one `Catalog` at startup so compiled statements stay
+cached in memory, and wrap each checked-out connection with `Database(conn, CATALOG)`.
 
 Create `queries/users.yml` and validate it offline for MySQL (`uv run folio validate queries/ --dialect mysql`):
 
@@ -255,27 +259,18 @@ def create_and_fetch_user(email: str, name: str) -> dict | None:
 
 With `autocommit=True`, Folio manages `BEGIN` / `COMMIT` / `ROLLBACK` around
 writes and `with db.transaction():`. If your existing connection uses
-`autocommit=False` or already has an open transaction (`conn.begin()`), Folio
-uses `SAVEPOINT`s and leaves the outer commit or rollback to your application.
+`autocommit=False` or already has an open transaction (`conn.begin()` or
+`conn.start_transaction()`), Folio uses `SAVEPOINT`s and leaves the outer
+commit or rollback to your application.
 
-If your app uses a different `%s`-style MySQL driver (such as
-`mysql-connector-python` or `mysqlclient`), use compile-only mode and pass the
-compiled SQL and params directly to your driver's cursor:
-
-```python
-query = CATALOG.compile("users.find", id=42)
-cursor.execute(query.sql, query.params)
-```
-
-Folio detects the driver. Use the SQL dialect of your server in YAML.
-Folio translates named binds, including those in CTEs, filters and shared
-predicates. It leaves database functions and operators in your SQL.
+The exact same `Database(conn, CATALOG)` pattern works with `MySQLdb.connect(...)`
+(`mysqlclient`) and `mysql.connector.connect(...)` (`mysql-connector-python`).
 
 | Connection | Compile-only dialect | Driver parameters | Generated keys |
 | --- | --- | --- | --- |
 | `sqlite3` | `sqlite` (default) | `?` | `last_id` or `RETURNING` |
 | psycopg 3 | `postgres` | `%s` | `RETURNING id` |
-| PyMySQL | `mysql` | `%s` | `last_id` for an auto-increment insert |
+| PyMySQL / `mysqlclient` / `mysql-connector-python` | `mysql` | `%s` | `last_id` for an auto-increment insert |
 
 For compile-only use, select the dialect explicitly, for example
 `Catalog("queries", dialect="postgres")`. When compiling through an existing
@@ -594,6 +589,15 @@ statement.
 Validation checks the catalog format and placeholder syntax. Only the database
 can check the full SQL against your schema. Keep SQL and statement selection
 under application control and use database permissions to restrict access.
+
+## Agent skill
+
+To teach coding agents in any consuming application how to inspect, validate,
+compile, and write Folio catalogs, copy [skills/folio/SKILL.md](skills/folio/SKILL.md)
+into your project (for example `.agents/skills/folio/SKILL.md`).
+
+See [FEATURES.md](FEATURES.md) for planned future additions and explicit
+non-goals.
 
 ## Run from a checkout
 
