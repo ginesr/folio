@@ -257,10 +257,30 @@ class DatabaseTest(unittest.TestCase):
         self.assertNotIn("secret", str(caught.exception))
         self.assertEqual(caught.exception.statement, "items.bad")
         self.assertTrue(caught.exception.code)
+        self.assertEqual(caught.exception.driver_error, "OperationalError")
+        self.assertTrue(caught.exception.operational)
         self.assertTrue(self.conn.in_transaction)
         self.conn.rollback()
         self.assertEqual(db.count("items.search", **self.params), 4)
         self.assertIs(self.conn.row_factory, sqlite3.Row)
+
+    def test_cursor_batch_size_and_validation(self):
+        with self.db.cursor(
+            "items.search", **self.params, page=Page(1, 10), batch_size=2
+        ) as rows:
+            self.assertEqual([r["id"] for r in rows], [1, 3, 2, 4])
+
+        self.queries.clear()
+        for bad in (0, -1, True, False, 1.5, "8"):
+            with (
+                self.subTest(batch_size=bad),
+                self.assertRaises(BindError),
+                self.db.cursor(
+                    "items.search", **self.params, page=Page(1, 10), batch_size=bad
+                ),
+            ):
+                self.fail()
+        self.assertEqual(self.queries, [])
 
     def test_nulls_order_and_configurable_max_page_size(self):
         with self.assertRaises(BindError):

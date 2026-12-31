@@ -224,6 +224,8 @@ class WriteTest(unittest.TestCase):
         with self.assertRaises(ExecutionError) as caught:
             self.db.execute_many("items.create", [{"owner": 7, "name": "secret"}] * 2)
         self.assertNotIn("secret", str(caught.exception))
+        self.assertEqual(caught.exception.driver_error, "IntegrityError")
+        self.assertFalse(caught.exception.operational)
         self.assertEqual(self.names(), ["caller"])
         self.assertTrue(self.conn.in_transaction)
         with self.db.transaction():

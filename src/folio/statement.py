@@ -77,6 +77,10 @@ class Statement:
             raise BindError(f"{self.name}: MySQL does not support RETURNING")
         if self.operation == "merge" and dialect != "postgres":
             raise BindError(f"{self.name}: {dialect} does not support MERGE")
+        if dialect != "postgres" and "WRITING_CTE" in self.sql.outer:
+            raise BindError(
+                f"{self.name}: {dialect} does not support data-modifying CTEs"
+            )
         if dialect == "mysql" and self.defaults and self.defaults.uses_nulls_order:
             raise BindError(
                 f"{self.name}: MySQL does not support NULLS FIRST or NULLS LAST"
@@ -240,7 +244,14 @@ def statement(
 
     description = _description(name, entry)
     cte = (
-        fragment(name, entry["with"], "WITH", predicates, dialect)
+        fragment(
+            name,
+            entry["with"],
+            "WITH",
+            predicates,
+            dialect,
+            allow_writes=operation != "select",
+        )
         if "with" in entry
         else None
     )

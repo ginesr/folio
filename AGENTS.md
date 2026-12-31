@@ -11,7 +11,7 @@ Folio keeps raw SQL in a single directory of UTF-8 YAML files and calls statemen
 - **Synchronous only — no `async`/`await`.** Do not add async adapters, `AsyncDatabase`, or event-loop dependencies.
 - **No Jinja or string interpolation in SQL.** Dynamic behavior uses only Folio's bounded slots (`{{filters}}`, `{{order}}`, `{{page}}`), shared predicates (`{{use:name(alias)}}`), and typed parameter binding.
 - **No ORM, table models, or migration runner.** Folio executes SQL and returns plain `dict` rows by default. Structured DTOs (`dataclass`, Pydantic) belong in optional application `QuerySpec.transform()` layers (see `examples/dtos.py`).
-- **Never leak bound data or raw driver messages.** Keep bound values out of `ExecutionError`, `BindError`, and `repr(Query)`. Use `ExecutionError.code` and `ExecutionError.statement` for structured error handling.
+- **Never leak bound data or raw driver messages.** Keep bound values out of `ExecutionError`, `BindError`, and `repr(Query)`. Use `ExecutionError.code`, `ExecutionError.statement`, `ExecutionError.driver_error`, and `ExecutionError.operational` for structured error handling.
 - **Fail closed at load/bind time.** Reject duplicate YAML keys, symlinks, unknown fields, missing/extra parameters, unguarded `UPDATE`/`DELETE` without outer `WHERE` (unless `allow_all: true`), and dialect-unsupported features offline.
 - **Minimal dependencies.** Core runtime depends only on Python 3.12+ and `PyYAML`.
 
@@ -59,7 +59,7 @@ uv run folio stub -d queries --dialect postgres -o app/query_types.py
   - Reads (`operation: select`, default): `sql`, `with`, `result` (`rows` | `row` | `value`), `description`, `count`, `filters`, `sort`, `default_sort`, `max_page_size`.
   - Writes (`operation: insert | update | delete | merge`): `sql`, `with`, `result` (only with outer `RETURNING`), `description`, plus `allow_all` (`bool`, only for `update` | `delete`).
 - **SQL structure**:
-  - Put `WITH ...` in the separate `with:` field; start `sql:` with `SELECT`, `INSERT`, `UPDATE`, `DELETE`, or `MERGE`.
+  - Put `WITH ...` in the separate `with:` field; start `sql:` with `SELECT`, `INSERT`, `UPDATE`, `DELETE`, or `MERGE`. Data-modifying CTEs inside `with:` (`INSERT`/`UPDATE`/`DELETE`) are supported on `postgres` write statements only (rejected on `select`, `sqlite`, and `mysql`).
   - Omit the trailing semicolon.
   - `SELECT ... FOR UPDATE` / `FOR SHARE` row locking is allowed on `postgres` and `mysql` (`FOR NO KEY UPDATE` / `FOR KEY SHARE` on `postgres` only; rejected on `sqlite`).
   - `MERGE` is supported on `postgres` only.

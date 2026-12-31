@@ -244,3 +244,100 @@ class CompilerTest(unittest.TestCase):
         with self.assertRaises(CatalogError):
             (self.root / "bad.yml").write_text("x: {sql: 'SELECT @id'}")
             Catalog(self.root, dialect="postgres").validate()
+
+    def test_postgres_data_modifying_ctes_are_dialect_and_write_scoped(self):
+        (self.root / "archive.yml").write_text(
+            yaml.safe_dump(
+                {
+                    "replace": {
+                        "operation": "insert",
+                        "with": (
+                            "WITH archived AS ("
+                            "INSERT INTO history (id, data) VALUES (:id, :prev) "
+                            "ON CONFLICT DO NOTHING"
+                            ")"
+                        ),
+                        "sql": (
+                            "INSERT INTO items (id, data) VALUES (:id, :data) "
+                            "ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data"
+                        ),
+                    },
+                    "retire": {
+                        "operation": "delete",
+                        "with": (
+                            "WITH archived AS ("
+                            "INSERT INTO history (id, data) VALUES (:id, :prev) "
+                            "ON CONFLICT DO NOTHING"
+                            ")"
+                        ),
+                        "sql": "DELETE FROM items WHERE id = :id",
+                    },
+                    "move": {
+                        "operation": "update",
+                        "with": (
+                            "WITH popped AS ("
+                            "DELETE FROM queue WHERE id = :id RETURNING id"
+                            ")"
+                        ),
+                        "sql": "UPDATE items SET state = :state WHERE id IN (SELECT id FROM popped)",
+                    },
+                }
+            )
+        )
+        pg = Catalog(self.root, dialect="postgres")
+        self.assertEqual(
+            pg.validate(), ["archive.move", "archive.replace", "archive.retire"]
+        )
+        query = pg.compile("archive.replace", id=7, prev="old", data="new")
+        self.assertEqual(query.params, (7, "old", 7, "new"))
+        self.assertEqual(query.operation, "insert")
+
+        for other in ("sqlite", "mysql"):
+            with self.subTest(other=other):
+                other_cat = Catalog(self.root, dialect=other)
+                with self.assertRaises(CatalogError):
+                    other_cat.validate()
+                with self.assertRaises(BindError):
+                    other_cat.compile("archive.replace", id=7, prev="old", data="new")
+
+        # Data-modifying CTEs remain forbidden on SELECT, outside CTE parens, with MERGE,
+        # and cannot bypass the outer WHERE guard on UPDATE/DELETE.
+        for label, entry in (
+            (
+                "select_with_write_cte",
+                {
+                    "with": "WITH x AS (DELETE FROM items WHERE id = :id RETURNING id)",
+                    "sql": "SELECT id FROM x",
+                },
+            ),
+            (
+                "dangling_write_in_with",
+                {
+                    "operation": "insert",
+                    "with": "WITH x AS (SELECT 1) DELETE FROM items WHERE id = 1",
+                    "sql": "INSERT INTO items (id) VALUES (:id)",
+                },
+            ),
+            (
+                "merge_in_cte",
+                {
+                    "operation": "insert",
+                    "with": "WITH x AS (MERGE INTO a USING b ON a.id = b.id WHEN MATCHED THEN DELETE)",
+                    "sql": "INSERT INTO items (id) VALUES (:id)",
+                },
+            ),
+            (
+                "missing_outer_where",
+                {
+                    "operation": "delete",
+                    "with": "WITH x AS (DELETE FROM queue WHERE id = :id RETURNING id)",
+                    "sql": "DELETE FROM items",
+                },
+            ),
+        ):
+            with self.subTest(label=label):
+                bad_dir = self.root / label
+                bad_dir.mkdir()
+                (bad_dir / "bad.yml").write_text(yaml.safe_dump({"op": entry}))
+                with self.assertRaises(CatalogError):
+                    Catalog(bad_dir, dialect="postgres").validate()

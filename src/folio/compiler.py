@@ -145,6 +145,8 @@ def _parse(
     predicates: dict[str, Predicate],
     outer: set[str],
     dialect: str,
+    *,
+    allow_writes: bool = False,
 ):
     if not isinstance(sql, str) or not sql.strip():
         raise CatalogError(f"{name}: expected nonempty SQL for {kind}")
@@ -173,8 +175,12 @@ def _parse(
             if depth < 0:
                 raise CatalogError(f"{name}: unexpected closing parenthesis")
         if not writing and keyword in {"INSERT", "UPDATE", "DELETE", "INTO", "MERGE"}:
+            # Allow data-modifying CTEs (WITH x AS (INSERT/UPDATE/DELETE ...)) on write statements;
+            # dialect support (PostgreSQL only) is checked in Statement.check_dialect().
+            if kind == "WITH" and allow_writes and depth > 0 and keyword != "MERGE":
+                outer.add("WRITING_CTE")
             # Allow SELECT ... FOR [NO KEY] UPDATE row locking at top level.
-            if kind == "SELECT" and depth == 0 and keyword == "UPDATE":
+            elif kind == "SELECT" and depth == 0 and keyword == "UPDATE":
                 if recent[-1:] == ["FOR"]:
                     outer.add("FOR_UPDATE")
                 elif recent[-3:] == ["FOR", "NO", "KEY"]:
@@ -308,13 +314,18 @@ class Fragment:
         return "".join(sql), tuple(params)
 
 
-def fragment(name, sql, kind, predicates, dialect, *, prefix=None) -> Fragment:
+def fragment(
+    name, sql, kind, predicates, dialect, *, prefix=None, allow_writes: bool = False
+) -> Fragment:
     parts = list(prefix.parts) + ["\n"] if prefix else []
     binds = dict(prefix.binds) if prefix else {}
     text = []
-    # Keep CTE and subquery clauses out of the outer write guard.
-    outer = set()
-    for part in _parse(name, sql, kind, predicates, outer, dialect):
+    # Keep CTE and subquery clauses out of the outer write guard, while retaining
+    # the dialect marker for data-modifying CTEs.
+    outer = {"WRITING_CTE"} if prefix and "WRITING_CTE" in prefix.outer else set()
+    for part in _parse(
+        name, sql, kind, predicates, outer, dialect, allow_writes=allow_writes
+    ):
         if isinstance(part, str):
             text.append(part)
             continue

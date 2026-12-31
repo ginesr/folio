@@ -72,10 +72,15 @@ class Adapter:
             )
             if not code and exc.args and isinstance(exc.args[0], int):
                 code = exc.args[0]
+            error_type = type(exc).__name__
+            op_type = getattr(self.driver, "OperationalError", None)
+            operational = isinstance(op_type, type) and isinstance(exc, op_type)
             raise ExecutionError(
-                f"{name}: {code or type(exc).__name__}",
+                f"{name}: {code or error_type}",
                 statement=name,
                 code=code,
+                driver_error=error_type,
+                operational=operational,
             ) from None
 
 

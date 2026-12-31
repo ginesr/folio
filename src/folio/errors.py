@@ -19,10 +19,14 @@ class ExecutionError(FolioError):
         *,
         statement: str | None = None,
         code: str | int | None = None,
+        driver_error: str | None = None,
+        operational: bool = False,
     ):
         super().__init__(message)
         self.statement = statement
         self.code = code
+        self.driver_error = driver_error
+        self.operational = operational
 
 
 class ResultError(FolioError):

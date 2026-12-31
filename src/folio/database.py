@@ -243,9 +243,16 @@ class Database:
 
     @contextmanager
     def cursor(
-        self, name: str | QuerySpec[Any], /, **params: object
+        self,
+        name: str | QuerySpec[Any],
+        /,
+        *,
+        batch_size: int = 256,
+        **params: object,
     ) -> Generator[Iterator[Row]]:
         """Yield a bounded-memory iterator of dictionaries within a with block."""
+        if type(batch_size) is not int or batch_size < 1:
+            raise BindError("batch_size must be a positive integer")
         name, params = resolve(name, params)
         query = self.catalog._lookup(name).bind(params)
         if query.operation != "select" or query.result != "rows" or query.count:
@@ -268,7 +275,7 @@ class Database:
 
                     def counted() -> Generator[Row]:
                         nonlocal yielded
-                        for row in _stream(cursor, columns):
+                        for row in _stream(cursor, columns, batch_size):
                             yielded += 1
                             yield row
 
@@ -353,7 +360,7 @@ def _columns(name: str, cursor: Any) -> list[str]:
     return columns
 
 
-def _stream(cursor: Any, columns: list[str]) -> Iterator[Row]:
-    while batch := cursor.fetchmany(256):
+def _stream(cursor: Any, columns: list[str], batch_size: int = 256) -> Iterator[Row]:
+    while batch := cursor.fetchmany(batch_size):
         for row in batch:
             yield dict(zip(columns, row, strict=True))

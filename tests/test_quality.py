@@ -50,7 +50,8 @@ class QualityTest(unittest.TestCase):
                 (
                     "mixed",
                     "find: {result: row, sql: 'SELECT :id'}\n"
-                    "add: {operation: insert, sql: 'INSERT INTO t(x) VALUES (:x)'}\n",
+                    "add: {operation: insert, sql: 'INSERT INTO t(x) VALUES (:x)'}\n"
+                    "chunked: {sql: 'SELECT :batch_size AS n'}\n",
                 ),
             ):
                 queries = root / label
@@ -90,6 +91,8 @@ class QualityTest(unittest.TestCase):
                 "    db.run('customers.find', id=1)\n"
                 "    db.run('customers.selected', tenant_id=7, ids=[1, 2])\n"
                 "    db.run('store.orders.search', tenant_id=7, page=Page(1, 25), sort=Sort.desc('total'))\n"
+                "    with db.cursor('store.orders.search', tenant_id=7, page=Page(1, 25), batch_size=8) as rows:\n"
+                "        list(rows)\n"
                 "    db.execute('store.management.create', tenant_id=7, customer_id=1, total_cents=100)\n",
                 encoding="utf-8",
             )
@@ -120,6 +123,10 @@ class QualityTest(unittest.TestCase):
                 (
                     "missing_page",
                     "    db.run('store.orders.search', tenant_id=7)\n",
+                ),
+                (
+                    "bad_batch_size",
+                    "    with db.cursor('store.orders.search', tenant_id=7, page=Page(1, 25), batch_size='8'): pass\n",
                 ),
             ):
                 bad_app = root / f"bad_{label}.py"

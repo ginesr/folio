@@ -25,6 +25,8 @@ def _signature_args(
     *,
     include_controls: bool,
     allow_page: bool = True,
+    extra_args: Sequence[str] = (),
+    reserved: frozenset[str] = _RESERVED,
 ) -> tuple[str, str | None]:
     required: list[tuple[str, str]] = list(info.params.items())
     optional: list[tuple[str, str]] = []
@@ -32,10 +34,11 @@ def _signature_args(
         optional.extend(binds.items())
 
     all_names = [name for name, _ in required] + [name for name, _ in optional]
-    if any(keyword.iskeyword(name) or name in _RESERVED for name in all_names):
-        parts = ["**params: Any"]
+    if any(keyword.iskeyword(name) or name in reserved for name in all_names):
+        parts = [*extra_args, "**params: Any"]
         comment = "params: " + ", ".join(all_names)
-        return ", ".join(parts), comment
+        prefix = "*, " if extra_args else ""
+        return prefix + ", ".join(parts), comment
 
     parts: list[str] = []
     for param, kind in required:
@@ -46,6 +49,7 @@ def _signature_args(
         parts.append(f"{param}: {_param_type(kind)} = ...")
     if include_controls and info.sort:
         parts.append("sort: Sort | None = ...")
+    parts.extend(extra_args)
     if not parts:
         return "", None
     return "*, " + ", ".join(parts), None
@@ -69,9 +73,15 @@ def _emit_overload(
     *,
     include_controls: bool,
     allow_page: bool = True,
+    extra_args: Sequence[str] = (),
+    reserved: frozenset[str] = _RESERVED,
 ) -> None:
     args, comment = _signature_args(
-        info, include_controls=include_controls, allow_page=allow_page
+        info,
+        include_controls=include_controls,
+        allow_page=allow_page,
+        extra_args=extra_args,
+        reserved=reserved,
     )
     signature = f"self, name: Literal[{info.name!r}], /"
     if args:
@@ -179,6 +189,8 @@ def render_stub(statements: Sequence[StatementInfo], *, dialect: str = "sqlite")
             info,
             "AbstractContextManager[Iterator[Row]]",
             include_controls=True,
+            extra_args=("batch_size: int = ...",),
+            reserved=_RESERVED | {"batch_size"},
         )
     if streams:
         lines.append("    @overload")
@@ -190,6 +202,7 @@ def render_stub(statements: Sequence[StatementInfo], *, dialect: str = "sqlite")
         "        *,\n"
         "        page: Page | None = ...,\n"
         "        sort: Sort | None = ...,\n"
+        "        batch_size: int = ...,\n"
         "    ) -> AbstractContextManager[Iterator[Row]]: ..."
     )
 

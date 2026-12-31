@@ -66,6 +66,7 @@ uv run folio stub -d queries --dialect postgres -o app/query_types.py
 | Supported drivers | `sqlite3` | `psycopg` 3 | `PyMySQL`, `mysqlclient` (`MySQLdb`), `mysql-connector-python` |
 | `RETURNING` | Yes (3.35+) | Yes | Rejected |
 | `MERGE` | Rejected | Yes | Rejected |
+| Data-modifying CTEs (`with:` on writes) | Rejected | Yes | Rejected |
 | `Array([...])` | Rejected | Yes | Rejected |
 | `NULLS FIRST` / `LAST` | Yes | Yes | Rejected |
 | `FOR UPDATE` / `FOR SHARE` | Rejected | Yes | Yes |

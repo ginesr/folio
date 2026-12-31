@@ -20,6 +20,9 @@ def _fake_mysqldb():
     class Error(Exception):
         pass
 
+    class OperationalError(Error):
+        pass
+
     class Cursor:
         def __init__(self, conn):
             self.conn = conn
@@ -27,14 +30,18 @@ def _fake_mysqldb():
             self.rowcount = 1
             self.lastrowid = 42
             self._rows = [(1, "Ada"), (2, "Grace")]
+            self.fetch_sizes = []
             self.closed = False
 
         def execute(self, sql, params=None):
             self.conn.log.append((type(self).__name__, sql, params))
             if self.conn.fail_on and self.conn.fail_on in sql:
+                if self.conn.fail_operational:
+                    raise OperationalError("server has gone away")
                 raise Error(1062, "Duplicate entry 'secret-value' for key 'email'")
 
         def fetchmany(self, size=1):
+            self.conn.fetch_sizes.append(size)
             batch, self._rows = self._rows[:size], self._rows[size:]
             return batch
 
@@ -51,7 +58,9 @@ def _fake_mysqldb():
         def __init__(self, *, autocommit=True):
             self._autocommit = autocommit
             self.log = []
+            self.fetch_sizes = []
             self.fail_on = None
+            self.fail_operational = False
 
         def get_autocommit(self):
             return self._autocommit
@@ -71,6 +80,7 @@ def _fake_mysqldb():
 
     Connection.__module__ = "MySQLdb.connections"
     root.Error = Error
+    root.OperationalError = OperationalError
     root.connections = connections
     root.cursors = cursors
     connections.Connection = Connection
@@ -228,11 +238,13 @@ class MySQLAdaptersTest(unittest.TestCase):
             )
             self.assertEqual(ops[-1], "COMMIT")
 
-            # Streaming uses SSCursor.
+            # Streaming uses SSCursor and forwards batch_size to fetchmany().
             conn.log.clear()
-            with db.cursor("users.list") as rows:
+            conn.fetch_sizes.clear()
+            with db.cursor("users.list", batch_size=1) as rows:
                 self.assertEqual(next(rows), {"id": 1, "name": "Ada"})
             self.assertEqual(conn.log[0][0], "SSCursor")
+            self.assertEqual(conn.fetch_sizes, [1])
 
             # Caller-owned transaction (autocommit=False) uses SAVEPOINT only.
             caller_conn = Connection(autocommit=False)
@@ -249,7 +261,18 @@ class MySQLAdaptersTest(unittest.TestCase):
                 db.execute("users.create", name="secret-value")
             self.assertEqual(caught.exception.code, 1062)
             self.assertEqual(caught.exception.statement, "users.create")
+            self.assertEqual(caught.exception.driver_error, "Error")
+            self.assertFalse(caught.exception.operational)
             self.assertNotIn("secret-value", str(caught.exception))
+
+            # OperationalError with no code is still identifiable for reconnect/retry logic.
+            conn.fail_operational = True
+            with self.assertRaises(ExecutionError) as caught_op:
+                db.execute("users.create", name="secret-value")
+            self.assertIsNone(caught_op.exception.code)
+            self.assertEqual(caught_op.exception.driver_error, "OperationalError")
+            self.assertTrue(caught_op.exception.operational)
+            self.assertNotIn("server has gone away", str(caught_op.exception))
 
     def test_mysql_connector_adapter_drains_streams_and_handles_transactions(self):
         modules, CMySQLConnection = _fake_mysql_connector()

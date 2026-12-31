@@ -43,14 +43,23 @@ directory must already exist. The [script](scripts/vendor.sh) copies only
 and any [database driver](#choose-a-driver) you use. SQLite is built into Python.
 
 Commit the copied directory in your application, including `FOLIO_REVISION`.
-It records the checkout's commit with a `-dirty` suffix for local package
-changes, or `unknown` when Git metadata is unavailable. Use the usual
-`from folio import Catalog, Database` imports and run `python -m folio validate`
-from the application directory to check your queries.
+It records the checkout's commit (or `unknown` when Git metadata is
+unavailable). By default the script refuses uncommitted changes in `src/folio`
+(pass `--allow-dirty` for local testing, which stamps a `-dirty` suffix). Use
+the usual `from folio import Catalog, Database` imports and run
+`python -m folio validate` from the application directory to check your
+queries.
 
-To update, rerun the same command from the desired Folio checkout, review the
-diff, and commit it in your application. **The script overwrites local edits
-and removes obsolete files** in the copy. It refuses a nonempty destination
+To verify a vendored copy matches the checkout without modifying files, run:
+
+```sh
+./scripts/vendor.sh --check ../myproject/folio
+```
+
+To update, commit upstream changes in Folio first, rerun the vendor command,
+review the diff, and commit it in your application. The script refuses to
+overwrite local edits in an existing vendored copy (relative to its recorded
+`FOLIO_REVISION`) unless you pass `--force`, and refuses a nonempty destination
 without `FOLIO_REVISION`. Keep your application code and queries outside it.
 
 ## Quickstart
@@ -114,8 +123,9 @@ Folio closes its cursors and leaves the connection's row factory unchanged.
 
 Use unique column names or aliases. Duplicate names and invalid result shapes
 raise `ResultError`. Driver failures raise `ExecutionError` with the statement
-name (`exc.statement`) and error code (`exc.code`), without leaking raw driver
-messages or bound data.
+name (`exc.statement`), error code (`exc.code`), DB-API exception class name
+(`exc.driver_error`) and `exc.operational` (`True` for driver
+`OperationalError`), without leaking raw driver messages or bound data.
 
 ## Validate, inspect, compile and stub a catalog
 
@@ -457,9 +467,10 @@ Annotations support static type checking. Put runtime rules in `validate()`.
 
 Streaming works for `rows` reads without totals. For an unpaged export use
 a query without `{{page}}` and omit the `Page` argument. Folio fetches up to
-256 rows at a time with a SQLite cursor, a PostgreSQL named cursor inside a
-transaction or a PyMySQL unbuffered cursor. Keep the connection dedicated to
-the stream until the `with` block exits. Even an early exit closes the cursor.
+256 rows at a time by default (override with `db.cursor(..., batch_size=N)`)
+with a SQLite cursor, a PostgreSQL named cursor inside a transaction or a
+PyMySQL unbuffered cursor. Keep the connection dedicated to the stream until
+the `with` block exits. Even an early exit closes the cursor.
 
 ## Writes and transactions
 
@@ -567,8 +578,9 @@ statement.
   `delete`, or PostgreSQL `merge`). Top-level row locking (`SELECT ... FOR
   UPDATE` / `FOR SHARE` on PostgreSQL and MySQL; `FOR NO KEY UPDATE` / `FOR KEY
   SHARE` on PostgreSQL) is checked against the target dialect and rejected on
-  SQLite. Put an optional `WITH` clause in a separate `with` block. Omit the
-  final semicolon.
+  SQLite. Put an optional `WITH` clause in a separate `with` block (PostgreSQL
+  write statements may include data-modifying CTEs such as `WITH archived AS
+  (INSERT ...)`). Omit the final semicolon.
 - Use `:name` for scalar values. Repeated names reuse the same input in SQL
   order. `None` binds SQL NULL. Missing and extra arguments raise `BindError`.
 - Use `:ids[]` for a nonempty list or tuple of scalars. Each item gets its own
